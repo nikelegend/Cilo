@@ -182,11 +182,15 @@ async fn post_form(client: &HttpClient, url: &str, form: &[(&str, &str)]) -> Res
         .collect::<Vec<_>>()
         .join("&");
     // waiting-scan/waiting-confirm là long-poll: server giữ request tới khi có trạng thái.
+    let cookies = cookie_header();
     let mut req = client
         .post(url)
         .timeout(std::time::Duration::from_secs(35))
         .header("content-type", FORM)
         .body(body);
+    if !cookies.is_empty() {
+        req = req.header("cookie", cookies);
+    }
     for (k, v) in web_headers() {
         req = req.header(k, v);
     }
@@ -240,15 +244,14 @@ fn urlencode(s: &str) -> String {
 
 /// GET trang account rồi bóc version `main-<ver>.js`.
 pub async fn load_version(client: &HttpClient) -> Result<String> {
-    let html = client
+    let resp = client
         .get(ACCOUNT_PAGE)
         .header("accept", "text/html,application/xhtml+xml")
         .header("referer", "https://chat.zalo.me/")
         .send()
-        .await?
-        .text()
-        .await
-        .unwrap_or_default();
+        .await?;
+    absorb_cookies(resp.headers());
+    let html = resp.text().await.unwrap_or_default();
     let needle = "stc-zlogin.zdn.vn/main-";
     let mut from = 0;
     while let Some(pos) = html[from..].find(needle) {
@@ -281,19 +284,19 @@ pub async fn request_qr(client: &HttpClient) -> Result<WebQr> {
     let _ = post_form(
         client,
         "https://id.zalo.me/account/logininfo",
-        &[("continue", "https://zalo.me/pc"), ("v", &version)],
+        &[("continue", CONTINUE), ("v", &version)],
     )
     .await?;
     let _ = post_form(
         client,
         "https://id.zalo.me/account/verify-client",
-        &[("type", "device"), ("continue", "https://zalo.me/pc"), ("v", &version)],
+        &[("type", "device"), ("continue", CONTINUE), ("v", &version)],
     )
     .await?;
     let gen = post_form(
         client,
         "https://id.zalo.me/account/authen/qr/generate",
-        &[("continue", "https://zalo.me/pc"), ("v", &version)],
+        &[("continue", CONTINUE), ("v", &version)],
     )
     .await?;
     let data = gen
@@ -476,6 +479,222 @@ pub async fn get_login_info(_client: &HttpClient, ctx: &Context) -> Result<(Stri
         return Err(ZaloApiError::Message("getLoginInfo: thiếu uid/zpw_enk".into()));
     }
     Ok((uid.to_string(), enk.to_string()))
+}
+
+fn no_redirect_client(ua: &str) -> Result<HttpClient> {
+    let mut b = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .http1_only()
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(ua.to_string());
+    if let Some(px) = crate::qr::lab_proxy() {
+        b = b.proxy(reqwest::Proxy::all(px).map_err(|e| ZaloApiError::Message(e.to_string()))?);
+    }
+    b.build().map_err(|e| ZaloApiError::Message(e.to_string()))
+}
+
+async fn get_follow_cookies(client: &HttpClient, start_url: &str, referer: &str) -> Result<()> {
+    let mut current = url::Url::parse(start_url)
+        .map_err(|e| ZaloApiError::Message(format!("invalid url {start_url}: {e}")))?;
+    for _ in 0..8 {
+        let cookies = cookie_header();
+        let mut req = client
+            .get(current.as_str())
+            .header(
+                "accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header("referer", referer);
+        if !cookies.is_empty() {
+            req = req.header("cookie", cookies);
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        absorb_cookies(resp.headers());
+        if status.is_redirection() {
+            if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) {
+                match current.join(loc) {
+                    Ok(next) => {
+                        current = next;
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        break;
+    }
+    Ok(())
+}
+
+async fn fetch_login_info_with_ctx(
+    ctx: &mut Context,
+    ua: &str,
+    computer_name: &str,
+    with_web_origin: bool,
+) -> Result<crate::qr::LoggedSession> {
+    use crate::crypto::aes_cbc_decrypt_request_key;
+    use crate::login::{encrypt_params, server_signkey_for};
+    use crate::utils::make_url;
+
+    let client = plain_client(ua)?;
+    let cookies = cookie_header();
+    let imei = ctx.imei.clone().unwrap_or_default();
+
+    let mut srv_p = BTreeMap::new();
+    srv_p.insert("imei".into(), imei.clone());
+    srv_p.insert("type".into(), ctx.api_type.to_string());
+    srv_p.insert("client_version".into(), ctx.api_version.to_string());
+    srv_p.insert("computer_name".into(), computer_name.to_string());
+    srv_p.insert("signkey".into(), server_signkey_for(ctx, computer_name));
+    if let Ok(srv_url) = make_url(ctx, crate::qr::GET_SERVER_INFO_URL, &srv_p, false) {
+        let mut req = client.get(&srv_url);
+        if !cookies.is_empty() {
+            req = req.header("cookie", &cookies);
+        }
+        if with_web_origin {
+            req = req
+                .header("origin", "https://chat.zalo.me")
+                .header("referer", "https://chat.zalo.me/");
+        }
+        if let Ok(r) = req.send().await {
+            absorb_cookies(r.headers());
+        }
+    }
+
+    let cookies = cookie_header();
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let payload = serde_json::json!({
+        "computer_name": computer_name,
+        "imei": imei,
+        "language": ctx.language,
+        "ts": ts_ms,
+    });
+    ctx.first_launch_ms = Some(ts_ms);
+    let enc = encrypt_params(ctx, &payload, "getlogininfo", true)?;
+    let encrypt_key = enc
+        .enk
+        .clone()
+        .ok_or_else(|| ZaloApiError::MissingParam("enk".into()))?;
+    let mut qp = enc.params.clone();
+    qp.insert("nretry".to_string(), "0".to_string());
+    let url = make_url(ctx, crate::qr::GET_LOGIN_INFO_URL, &qp, false)?;
+
+    let mut req = client.get(&url);
+    if !cookies.is_empty() {
+        req = req.header("cookie", &cookies);
+    }
+    if with_web_origin {
+        req = req
+            .header("origin", "https://chat.zalo.me")
+            .header("referer", "https://chat.zalo.me/");
+    }
+    let http = req.send().await?;
+    absorb_cookies(http.headers());
+    let resp: Value = http
+        .json()
+        .await
+        .map_err(|e| ZaloApiError::Message(format!("getLoginInfo http: {e}")))?;
+    if resp.get("error_code").and_then(|c| c.as_i64()) != Some(0) {
+        return Err(ZaloApiError::Message(format!("getLoginInfo rejected: {resp}")));
+    }
+    let data_b64 = resp
+        .get("data")
+        .and_then(|d| d.as_str())
+        .ok_or_else(|| ZaloApiError::Message("getLoginInfo: missing data".into()))?;
+    let inner: Value =
+        serde_json::from_slice(&aes_cbc_decrypt_request_key(&encrypt_key, data_b64)?)?;
+    if inner.get("error_code").and_then(|c| c.as_i64()) != Some(0) {
+        return Err(ZaloApiError::Message(format!("getLoginInfo inner: {inner}")));
+    }
+    let info = inner["data"].clone();
+    let uid = info
+        .get("uid")
+        .and_then(|u| u.as_str())
+        .unwrap_or("")
+        .to_string();
+    let secret_key = info
+        .get("zpw_enk")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    if uid.is_empty() || secret_key.is_empty() {
+        return Err(ZaloApiError::Message(
+            "getLoginInfo: missing uid/zpw_enk".into(),
+        ));
+    }
+    ctx.uid = Some(uid.clone());
+    ctx.secret_key = Some(secret_key.clone());
+    let zpw_ws = info
+        .get("zpw_ws")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str().map(|x| x.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(crate::qr::LoggedSession {
+        uid,
+        secret_key,
+        imei,
+        zpw_ws,
+        service_map: info
+            .get("zpw_service_map_v3")
+            .cloned()
+            .unwrap_or(Value::Null),
+        raw_login_info: info,
+    })
+}
+
+/// Hoàn tất đăng nhập sau khi người dùng xác nhận Web QR (`id.zalo.me`):
+/// `checksession` (theo redirect giữ đủ cookie) → `chat.zalo.me` → `getLoginInfo`.
+pub async fn complete_login(ctx: &mut Context) -> Result<crate::qr::LoggedSession> {
+    let nr = no_redirect_client(WEB_UA)?;
+    get_follow_cookies(
+        &nr,
+        "https://id.zalo.me/account/checksession?continue=https%3A%2F%2Fchat.zalo.me%2Findex.html",
+        ACCOUNT_PAGE,
+    )
+    .await?;
+    let _ = get_follow_cookies(&nr, CONTINUE, ACCOUNT_PAGE).await;
+
+    // 1) Ưu tiên PC context (type=23, ver=690) để đồng bộ tối đa với WS/Sync-v2.
+    let mut pc_ctx = crate::context::create_pc_context(None);
+    pc_ctx.imei = Some(crate::utils::new_imei(crate::context::PC_USER_AGENT));
+    match fetch_login_info_with_ctx(
+        &mut pc_ctx,
+        crate::context::PC_USER_AGENT,
+        crate::context::COMPUTER_NAME,
+        true,
+    )
+    .await
+    {
+        Ok(sess) => {
+            *ctx = pc_ctx;
+            return Ok(sess);
+        }
+        Err(e) => {
+            eprintln!("[webqr] getLoginInfo (pc) fallback sang web: {e}");
+        }
+    }
+
+    // 2) Fallback sang Web context (type=30, ver=685).
+    let mut web_ctx = crate::context::create_context(None, None);
+    web_ctx.imei = Some(crate::utils::new_imei(WEB_UA));
+    web_ctx.user_agent = Some(WEB_UA.to_string());
+    let sess = fetch_login_info_with_ctx(
+        &mut web_ctx,
+        WEB_UA,
+        crate::context::COMPUTER_NAME,
+        true,
+    )
+    .await?;
+    *ctx = web_ctx;
+    Ok(sess)
 }
 
 #[allow(dead_code)]

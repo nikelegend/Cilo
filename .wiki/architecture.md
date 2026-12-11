@@ -27,3 +27,10 @@
   - `auto_check_updates` defaults to `false` in `src/system/window_state.rs`.
   - Update buttons, auto-check toggle, and GitHub footer links are hidden in Settings (`src/ui/settings.rs`).
 - When both are set (e.g. in `.github/workflows/release.yml` on your own repo), both SHA-256 and Ed25519 signature verification are strictly mandatory.
+
+## QR Login Flow & CI Targets
+- **QR Login (`crates/zalo-core/src/webqr.rs`, `crates/zalo-app/src/session.rs`):**
+  - Uses the official `id.zalo.me` Web QR flow (`logininfo` → `verify-client` → `authen/qr/generate` → `waiting-scan` → `waiting-confirm`) with the live JS version scraped from `id.zalo.me/account`.
+  - After phone confirmation, `webqr::complete_login` follows `id.zalo.me/account/checksession` redirects step-by-step to capture all `Set-Cookie` headers across subdomains, then calls `wpa.chat.zalo.me/api/login/getLoginInfo` (preferring PC context `type=23/ver=690` with automatic fallback to Web context `type=30/ver=685`).
+- **Release CI (`.github/workflows/release.yml`):**
+  - Builds 4 targets on `v*` tag push: `linux-deb-appimage`, `linux-rpm`, `windows` (x64), and `macos-arm64` (Apple Silicon). macOS Intel (`x64`) is excluded.

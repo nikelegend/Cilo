@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use zalo_core::context::{create_pc_context, PC_USER_AGENT};
 use zalo_core::qr::{self, HttpClient};
+use zalo_core::webqr::{self, WebQr, WebQrStatus};
 
 use crate::core::AppCore;
 
@@ -147,45 +148,36 @@ impl AppCore {
         Err("dùng qr_start (màn hình QR mới)".into())
     }
 
-    /// Bắt đầu QR PC flow. Poll loop chạy nền và emit `qr-status`/`qr-done`.
+    /// Bắt đầu luồng QR qua cổng xác thực web (`id.zalo.me`). Poll loop chạy nền và emit `qr-status`/`qr-done`.
     pub async fn qr_start(&self) -> Result<Value, String> {
-        eprintln!("[qr] qr_start (pc flow)");
+        eprintln!("[qr] qr_start (webqr id.zalo.me flow)");
         // Xoá cookie / HTTP client của phiên trước để không dính phiên cũ khi quét tài khoản khác.
         self.reset_account_caches();
-        let client = self.http_client()?;
-        let mut work_ctx = {
+        let client = webqr::plain_client(webqr::WEB_UA).map_err(|e| e.to_string())?;
+        {
             let mut ctx = Self::lock(&self.ctx)?;
             *ctx = create_pc_context(None);
             ctx.imei = Some(zalo_core::utils::new_imei(PC_USER_AGENT));
             ctx.secret_key = None;
             ctx.uid = None;
-            ctx.clone()
-        };
+        }
         self.set_cancel(false);
         let generation = self.next_qr_generation();
         self.set_last_status(json!({"state": "starting"}));
 
-        let begun = qr::request_qr(&client, &mut work_ctx).await.map_err(|e| {
-            eprintln!("[qr] reqqr thất bại: {e}");
+        let web_qr = webqr::request_qr(&client).await.map_err(|e| {
+            eprintln!("[qr] webqr request_qr thất bại: {e}");
             e.to_string()
         })?;
         eprintln!(
-            "[qr] pc QR ok img_len={} timeout={}",
-            begun.qr_image_b64.len(),
-            begun.timeout_secs
+            "[qr] webqr ok ver={} img_len={}",
+            web_qr.version,
+            web_qr.image_b64.len()
         );
-        {
-            let mut ctx = Self::lock(&self.ctx)?;
-            *ctx = work_ctx;
-        }
 
-        let image = begun.qr_image_b64.clone();
-        let expires_in = begun.timeout_secs;
-        let poll_interval = begun.retry_secs.max(2);
-        let scan_url = begun.scan_url;
-        let confirm_url = begun.confirm_url;
-        let timeout_secs = begun.timeout_secs.max(60);
-        let interval_secs = begun.retry_secs.max(2);
+        let image = web_qr.image_b64.clone();
+        let expires_in: i64 = 180;
+        let poll_interval: i64 = 2;
 
         // Báo waiting + ảnh NGAY (không đợi poll_scan đầu tiên, vì mạng chậm/timeout
         // sẽ khiến `qr_status` kẹt ở `starting` và UI mất QR).
@@ -193,15 +185,8 @@ impl AppCore {
 
         let core = self.clone();
         tokio::spawn(async move {
-            core.qr_poll_loop(
-                client,
-                scan_url,
-                confirm_url,
-                timeout_secs,
-                interval_secs,
-                generation,
-            )
-            .await;
+            core.web_qr_poll_loop(client, web_qr, expires_in, generation)
+                .await;
         });
 
         Ok(json!({
@@ -211,14 +196,11 @@ impl AppCore {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn qr_poll_loop(
+    async fn web_qr_poll_loop(
         self,
         client: HttpClient,
-        mut scan_url: String,
-        mut confirm_url: String,
+        web_qr: WebQr,
         timeout_secs: i64,
-        interval_secs: i64,
         generation: u64,
     ) {
         let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(60) as u64);
@@ -235,26 +217,11 @@ impl AppCore {
                 self.emit_status(json!({"state": "expired"}));
                 return;
             }
-            match qr::poll_scan(&client, &scan_url).await {
-                Ok(qr::QrStatus::NewQr {
-                    qr_image_b64,
-                    scan_url: s2,
-                    confirm_url: c2,
-                }) => {
-                    scan_url = s2;
-                    if !c2.is_empty() {
-                        confirm_url = c2;
-                    }
-                    self.emit_status(json!({
-                        "state": "waiting",
-                        "qr_image": qr_image_b64,
-                        "refreshed": true,
-                    }));
-                }
-                Ok(qr::QrStatus::Waiting) | Ok(qr::QrStatus::Confirmed(_)) => {
+            match webqr::poll_scan(&client, &web_qr).await {
+                Ok(WebQrStatus::Waiting) => {
                     self.emit_status(json!({"state": "waiting"}));
                 }
-                Ok(qr::QrStatus::Scanned { avatar, name }) => {
+                Ok(WebQrStatus::Scanned { avatar, name }) => {
                     self.emit_status(json!({
                         "state": "scanned",
                         "avatar": avatar,
@@ -262,20 +229,27 @@ impl AppCore {
                     }));
                     break;
                 }
-                Ok(qr::QrStatus::Expired) => {
+                Ok(WebQrStatus::Confirmed) => {
+                    break;
+                }
+                Ok(WebQrStatus::Declined) => {
+                    self.emit_status(json!({"state": "cancelled"}));
+                    return;
+                }
+                Ok(WebQrStatus::Expired) => {
                     self.emit_status(json!({"state": "expired"}));
                     return;
                 }
                 Err(e) => {
-                    eprintln!("[qr] scan poll: {e}");
+                    eprintln!("[qr] webqr scan poll: {e}");
                     self.emit_status(json!({"state": "waiting"}));
                 }
             }
-            tokio::time::sleep(Duration::from_secs(interval_secs.max(2) as u64)).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
         }
 
         let confirm_deadline = deadline + Duration::from_secs(60);
-        let confirm_data = loop {
+        loop {
             if generation != self.current_qr_generation() {
                 return;
             }
@@ -287,22 +261,27 @@ impl AppCore {
                 self.emit_status(json!({"state": "expired"}));
                 return;
             }
-            match qr::poll_confirm(&client, &confirm_url).await {
-                Ok(qr::QrStatus::Confirmed(data)) => {
-                    break data;
+            match webqr::poll_confirm(&client, &web_qr).await {
+                Ok(WebQrStatus::Confirmed) => {
+                    break;
                 }
-                Ok(qr::QrStatus::Expired) => {
+                Ok(WebQrStatus::Declined) => {
+                    self.emit_status(json!({"state": "cancelled"}));
+                    return;
+                }
+                Ok(WebQrStatus::Expired) => {
                     self.emit_status(json!({"state": "expired"}));
                     return;
                 }
                 Ok(_) => {}
-                Err(e) => eprintln!("[qr] confirm poll: {e}"),
+                Err(e) => eprintln!("[qr] webqr confirm poll: {e}"),
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
-        };
+        }
 
+        let confirm_data = Value::Null;
         self.emit_status(json!({"state": "confirmed"}));
-        eprintln!("[qr] confirmed -> complete_login");
+        eprintln!("[qr] webqr confirmed -> complete_login");
 
         let mut work_ctx = match Self::lock(&self.ctx) {
             Ok(ctx) => ctx.clone(),
@@ -311,7 +290,7 @@ impl AppCore {
                 return;
             }
         };
-        match qr::complete_login(&client, &mut work_ctx).await {
+        match webqr::complete_login(&mut work_ctx).await {
             Ok(sess) => {
                 // 1) Dừng ngay vòng lặp WS cũ, nâng `session_gen` và cô lập tuyệt đối theo tài khoản
                 // trước khi chuyển SQLite sang `<data_dir>/accounts/<uid>/zalo-lite.db`.
