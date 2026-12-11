@@ -262,7 +262,9 @@ jobs:
           mkdir -p dist/dmg-root
           cp -R dist/Cilo.app dist/dmg-root/Cilo.app
           ln -s /Applications dist/dmg-root/Applications
-          hdiutil create -volname "Cilo" -srcfolder dist/dmg-root -ov -format UDZO "dist/Cilo-macos-arm64.dmg"
+          APP_KB=$(du -sk dist/dmg-root | awk '{print $1}')
+          DMG_MB=$(( (APP_KB / 1024) + 64 ))
+          hdiutil create -volname "Cilo" -srcfolder dist/dmg-root -size "${DMG_MB}m" -fs HFS+ -ov -format UDZO "dist/Cilo-macos-arm64.dmg"
           rm -rf dist/dmg-root
       - uses: actions/upload-artifact@v4
         with:
@@ -342,7 +344,9 @@ jobs:
           mkdir -p dist/dmg-root
           cp -R dist/Cilo.app dist/dmg-root/Cilo.app
           ln -s /Applications dist/dmg-root/Applications
-          hdiutil create -volname "Cilo" -srcfolder dist/dmg-root -ov -format UDZO "dist/Cilo-macos-x64.dmg"
+          APP_KB=$(du -sk dist/dmg-root | awk '{print $1}')
+          DMG_MB=$(( (APP_KB / 1024) + 64 ))
+          hdiutil create -volname "Cilo" -srcfolder dist/dmg-root -size "${DMG_MB}m" -fs HFS+ -ov -format UDZO "dist/Cilo-macos-x64.dmg"
           rm -rf dist/dmg-root
       - uses: actions/upload-artifact@v4
         with:

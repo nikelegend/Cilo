@@ -39,11 +39,24 @@ fn millis() -> i64 {
 }
 
 fn hostname() -> String {
+    #[cfg(target_os = "windows")]
+    if let Ok(name) = std::env::var("COMPUTERNAME") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(name) = std::env::var("HOSTNAME") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
     std::fs::read_to_string("/etc/hostname")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "zalo-lite".to_string())
+        .unwrap_or_else(|| "Cilo-Desktop".to_string())
 }
 
 /// Cấu trúc tham số yêu cầu đăng nhập phiên desktop:
@@ -412,10 +425,13 @@ async fn fetch_json_tolerant(
     // Long-poll + cookie bắc cầu: cookie do reqqr cấp trên wpa.chat.zalo.me
     // phải gửi tường minh sang qr.id.zalo.me, nếu không server coi QR vô hiệu.
     let cookies = crate::webqr::cookie_header();
-    let http = client
+    let mut req = client
         .get(url)
-        .timeout(std::time::Duration::from_secs(60))
-        .header("cookie", cookies)
+        .timeout(std::time::Duration::from_secs(60));
+    if !cookies.is_empty() {
+        req = req.header("cookie", cookies);
+    }
+    let http = req
         .send()
         .await
         .map_err(|e| {

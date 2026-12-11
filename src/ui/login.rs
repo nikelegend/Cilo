@@ -163,8 +163,8 @@ pub fn render_login(store: &Entity<AppStore>, window: &mut Window, cx: &mut App)
                                 .text_color(pal.muted)
                                 .child(t(
                                     lang,
-                                    "Zalo trên Linux · bản gọn nhẹ",
-                                    "Zalo for Linux · lightweight client",
+                                    "Zalo trên Desktop · bản gọn nhẹ",
+                                    "Zalo for Desktop · lightweight client",
                                 )),
                         ),
                 ),
