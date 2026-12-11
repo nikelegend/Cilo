@@ -33,4 +33,5 @@
   - Uses the official `id.zalo.me` Web QR flow (`logininfo` → `verify-client` → `authen/qr/generate` → `waiting-scan` → `waiting-confirm`) with the live JS version scraped from `id.zalo.me/account`.
   - After phone confirmation, `webqr::complete_login` follows `id.zalo.me/account/checksession` redirects step-by-step to capture all `Set-Cookie` headers across subdomains, then calls `wpa.chat.zalo.me/api/login/getLoginInfo` (preferring PC context `type=23/ver=690` with automatic fallback to Web context `type=30/ver=685`).
 - **Release CI (`.github/workflows/release.yml`):**
-  - Builds 4 targets on `v*` tag push: `linux-deb-appimage`, `linux-rpm`, `windows` (x64), and `macos-arm64` (Apple Silicon). macOS Intel (`x64`) is excluded.
+  - Builds 2 targets by default on `v*` tag push: `windows` (x64) and `macos-arm64` (Apple Silicon).
+  - Linux jobs (`linux-deb-appimage`, `linux-rpm`) are temporarily opt-in via manual `workflow_dispatch` only; macOS Intel (`x64`) is removed.
