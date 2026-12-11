@@ -217,6 +217,8 @@ pub fn start_qr(store: Entity<AppStore>, cx: &mut App) {
         s.qr_busy = true;
         s.qr_err = false;
         s.qr_image = None;
+        s.qr_name.clear();
+        s.qr_avatar.clear();
         s.qr_msg = i18n::t(s.lang(), "Đang tạo mã QR…", "Generating QR code…").into();
         cx.notify();
         false
@@ -511,11 +513,21 @@ fn handle_qr_status(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
                 s.qr_avatar = av.to_string();
             }
         }
+        let refreshed = payload
+            .get("refreshed")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        if refreshed {
+            s.qr_name.clear();
+            s.qr_avatar.clear();
+            s.qr_err = false;
+            s.qr_busy = false;
+        }
         let mut retry = false;
         let lang = s.lang();
         match state {
             "waiting" => {
-                if s.qr_msg.is_empty() {
+                if s.qr_msg.is_empty() || refreshed {
                     s.qr_msg = i18n::t(
                         lang,
                         "Quét mã bằng Zalo trên điện thoại",
@@ -542,6 +554,9 @@ fn handle_qr_status(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
             }
             "expired" => {
                 s.qr_image = None;
+                s.qr_name.clear();
+                s.qr_avatar.clear();
+                s.qr_busy = false;
                 s.qr_msg = i18n::t(
                     lang,
                     "Mã QR đã hết hạn, đang lấy mã mới…",
@@ -552,6 +567,9 @@ fn handle_qr_status(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
             }
             "cancelled" => {
                 s.qr_image = None;
+                s.qr_name.clear();
+                s.qr_avatar.clear();
+                s.qr_busy = false;
                 s.qr_msg = i18n::t(lang, "Đã huỷ đăng nhập", "Login cancelled").into();
             }
             "error" => {
