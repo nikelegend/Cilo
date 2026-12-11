@@ -883,7 +883,7 @@ pub fn handle_ws_event(core: &AppCore, v: &Value) {
                         add(s);
                     }
                 }
-                if let Ok(extra) = std::env::var("ZALUX_FALLBACK_RELAYS") {
+                if let Ok(extra) = std::env::var("CILO_FALLBACK_RELAYS") {
                     for ip in extra.split(',').map(str::trim) {
                         add(ip);
                     }
@@ -1517,7 +1517,7 @@ pub fn saved_camera_device_pref(data_dir: &std::path::Path) -> String {
 }
 
 pub fn preferred_camera_device(data_dir: &std::path::Path) -> String {
-    if let Ok(env_cam) = std::env::var("ZALUX_CAMERA") {
+    if let Ok(env_cam) = std::env::var("CILO_CAMERA") {
         if !env_cam.trim().is_empty() {
             return env_cam;
         }

@@ -1,4 +1,4 @@
-//! Zalux Rush — Native 120Hz GPU-accelerated Zalo desktop client (GPUI + zalo-core/zalo-app).
+//! Cilo — Native 120Hz GPU-accelerated Zalo desktop client (GPUI + zalo-core/zalo-app).
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
@@ -70,9 +70,9 @@ fn open_main_window(
         WindowBounds::Windowed(bounds)
     };
     let initial_title = if logged_in && !me_name.is_empty() {
-        format!("Zalux - {me_name}")
+        format!("Cilo - {me_name}")
     } else {
-        "Zalux".to_string()
+        "Cilo".to_string()
     };
 
     let opts = WindowOptions {
@@ -85,7 +85,7 @@ fn open_main_window(
         show: !selftest::is_headless_self_test(),
         is_resizable: true,
         is_minimizable: true,
-        app_id: Some("zalux-r".to_string()),
+        app_id: Some("cilo".to_string()),
         window_min_size: Some(size(px(boot_win.min_w as f32), px(boot_win.min_h as f32))),
         window_decorations: Some(WindowDecorations::Server),
         icon,
@@ -205,9 +205,9 @@ fn rotate_log_if_oversized(log_path: &std::path::Path, max_bytes: u64) {
 }
 
 /// Bỏ qua `SIGPIPE` và chuyển hướng `stdout`/`stderr` sang tệp log quay vòng an toàn
-/// (`~/.local/share/me.zalo.lite.unofficial/app.log`, xoay khi >= 2 MB, fallback `/dev/null`).
+/// (`~/.local/share/io.cilo.Cilo/app.log`, xoay khi >= 2 MB, fallback `/dev/null`).
 /// Tránh tuyệt đối lỗi `EIO` / `EPIPE` làm `eprintln!` panic chết task WS/sync khi
-/// terminal hoặc PTY mẹ bị đóng. Đặt `ZALUX_STDERR=1` để giữ nguyên đầu ra terminal.
+/// terminal hoặc PTY mẹ bị đóng. Đặt `CILO_STDERR=1` để giữ nguyên đầu ra terminal.
 #[cfg(unix)]
 fn configure_safe_stdio_log() {
     use std::io::Write as _;
@@ -224,7 +224,7 @@ fn configure_safe_stdio_log() {
         let _ = signal(SIGPIPE, SIG_IGN);
     }
 
-    if std::env::var("ZALUX_STDERR").ok().as_deref() == Some("1")
+    if std::env::var("CILO_STDERR").ok().as_deref() == Some("1")
         || selftest::is_headless_self_test()
     {
         return;
@@ -255,7 +255,7 @@ fn configure_safe_stdio_log() {
         });
 
     if let Some(mut file) = target_file {
-        let _ = writeln!(file, "\n--- zalux-r start pid={} ---", std::process::id());
+        let _ = writeln!(file, "\n--- cilo start pid={} ---", std::process::id());
         let fd = file.as_raw_fd();
         unsafe {
             let _ = dup2(fd, 1);
@@ -266,7 +266,7 @@ fn configure_safe_stdio_log() {
 
 fn main() {
     // Chế độ kiểm tra API liên tục không cần mở GUI (`--api-check` / `--api-watch [giây]`
-    // hoặc `ZALUX_API_CHECK=1` / `ZALUX_API_WATCH=60`).
+    // hoặc `CILO_API_CHECK=1` / `CILO_API_WATCH=60`).
     if let Some(watch_secs) = selftest::cli_api_check_mode() {
         let code = selftest::run_headless_api_check(watch_secs);
         std::process::exit(code);
@@ -291,12 +291,12 @@ fn main() {
 
     // Khởi tạo hệ thống ghi log (`tracing-subscriber`).
     // Trên Windows GUI (`windows_subsystem = "windows"`), ghi trực tiếp vào `<data_dir>/app.log`
-    // quay vòng 2 MB (trừ khi đặt `ZALUX_STDERR=1`) để dễ chẩn đoán sự cố mà không cần cửa sổ console.
+    // quay vòng 2 MB (trừ khi đặt `CILO_STDERR=1`) để dễ chẩn đoán sự cố mà không cần cửa sổ console.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,zbus=warn,ksni=warn"));
     #[cfg(target_os = "windows")]
     {
-        let use_file = std::env::var("ZALUX_STDERR").ok().as_deref() != Some("1")
+        let use_file = std::env::var("CILO_STDERR").ok().as_deref() != Some("1")
             && !selftest::is_headless_self_test();
         let file_writer = if use_file {
             zalo_app::default_data_dir().ok().and_then(|dir| {
@@ -343,15 +343,15 @@ fn main() {
     system::SystemManager::install(api::events_tx());
 
     let boot_win = system::startup_window_plan();
-    let app_icon = image::load_from_memory(include_bytes!("../assets/zalux.png"))
+    let app_icon = image::load_from_memory(include_bytes!("../assets/cilo.png"))
         .ok()
         .map(|im| Arc::new(im.to_rgba8()));
 
     // `QuitMode::Explicit`: bắt buộc trên Linux để GPUI KHÔNG tự gọi `cx.quit()` khi bấm X đóng
-    // cửa sổ cuối cùng — Zalux mặc định thu gọn xuống khay hệ thống và chỉ thoát hẳn từ menu tray.
+    // cửa sổ cuối cùng — Cilo mặc định thu gọn xuống khay hệ thống và chỉ thoát hẳn từ menu tray.
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
-        .with_assets(ui::icons::ZaluxAssets)
+        .with_assets(ui::icons::CiloAssets)
         .run(move |cx: &mut App| {
         gpui_component::init(cx);
 
@@ -577,7 +577,7 @@ mod stdio_log_tests {
     #[test]
     fn rotate_log_moves_oversized_file_to_old_and_keeps_small_file() {
         let dir = std::env::temp_dir().join(format!(
-            "zalux-log-rot-test-{}-{}",
+            "cilo-log-rot-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

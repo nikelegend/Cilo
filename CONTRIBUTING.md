@@ -1,6 +1,6 @@
-# Đóng góp cho Zalux (`zalux-r`)
+# Đóng góp cho Cilo (`cilo`)
 
-Cảm ơn bạn đã quan tâm và muốn cải thiện Zalux. Mọi báo lỗi, góp ý trải nghiệm và Pull Request giúp ứng dụng nhanh, gọn và ổn định hơn đều rất được hoan nghênh.
+Cảm ơn bạn đã quan tâm và muốn cải thiện Cilo. Mọi báo lỗi, góp ý trải nghiệm và Pull Request giúp ứng dụng nhanh, gọn và ổn định hơn đều rất được hoan nghênh.
 
 ## Quy trình nhanh trước khi gửi PR
 
@@ -11,7 +11,7 @@ Cảm ơn bạn đã quan tâm và muốn cải thiện Zalux. Mọi báo lỗi,
 cargo check
 cargo test
 cargo test -p zalo-app
-cargo clippy --bin zalux-r -- -D clippy::correctness -D clippy::let_underscore_future
+cargo clippy --bin cilo -- -D clippy::correctness -D clippy::let_underscore_future
 ```
 
 3. Mô tả ngắn gọn vấn đề, cách sửa và kết quả đã kiểm thử trong phần mô tả PR (nếu sửa giao diện, hãy đính kèm ảnh chụp trước/sau).
@@ -25,7 +25,7 @@ cargo clippy --bin zalux-r -- -D clippy::correctness -D clippy::let_underscore_f
 
 ## Phạm vi không tiếp nhận (Anti-Abuse)
 
-Zalux được xây dựng cho nhu cầu nhắn tin và làm việc hằng ngày của người dùng máy tính. Dự án **không tiếp nhận** các thay đổi phục vụ gửi tin rác (spam), tự động hoá nuôi tài khoản hàng loạt, hoặc vượt qua giới hạn an toàn tài khoản.
+Cilo được xây dựng cho nhu cầu nhắn tin và làm việc hằng ngày của người dùng máy tính. Dự án **không tiếp nhận** các thay đổi phục vụ gửi tin rác (spam), tự động hoá nuôi tài khoản hàng loạt, hoặc vượt qua giới hạn an toàn tài khoản.
 
 ## Giấy phép & Nhãn hiệu
 

@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
-const TRAY_TITLE: &str = "Zalux";
+const TRAY_TITLE: &str = "Cilo";
 const ORDERING: Ordering = Ordering::SeqCst;
 
 static BADGE_TOTAL: AtomicI64 = AtomicI64::new(0);
@@ -266,7 +266,7 @@ pub const TRAY_ICON_SIZE: usize = 32;
 pub const WINDOW_ICON_SIZE: usize = 64;
 
 pub fn base_icon_rgba(size: usize) -> Option<(Vec<u8>, usize)> {
-    let img = image::load_from_memory(include_bytes!("../../assets/zalux.png"))
+    let img = image::load_from_memory(include_bytes!("../../assets/cilo.png"))
         .ok()?
         .to_rgba8();
     let resized = image::imageops::resize(
@@ -318,14 +318,14 @@ mod platform {
         argb
     }
 
-    struct ZaluxTray {
+    struct CiloTray {
         base_rgba: Vec<u8>,
         size: usize,
         unread: i64,
         event_tx: EventTx,
     }
 
-    impl ZaluxTray {
+    impl CiloTray {
         fn emit(&self, payload: serde_json::Value) {
             if menu_event_is_echo(crate::system::unix_ms()) {
                 return;
@@ -336,9 +336,9 @@ mod platform {
         }
     }
 
-    impl ksni::Tray for ZaluxTray {
+    impl ksni::Tray for CiloTray {
         fn id(&self) -> String {
-            "zalux-r".to_string()
+            "cilo".to_string()
         }
 
         fn title(&self) -> String {
@@ -372,7 +372,7 @@ mod platform {
             let lang = Lang::from_code(&settings.lang);
             vec![
                 StandardItem {
-                    label: t(lang, "Mở Zalux", "Open Zalux").to_string(),
+                    label: t(lang, "Mở Cilo", "Open Cilo").to_string(),
                     activate: Box::new(|this: &mut Self| {
                         this.emit(json!({ "action": "show-main" }));
                     }),
@@ -412,7 +412,7 @@ mod platform {
         let Some((base_rgba, size)) = base_icon_rgba(TRAY_ICON_SIZE) else {
             return;
         };
-        let tray = ZaluxTray {
+        let tray = CiloTray {
             base_rgba,
             size,
             unread: unread_total(),
@@ -581,7 +581,7 @@ mod platform {
         if hmenu.is_null() {
             return;
         }
-        let lbl_open = wide_nul(t(lang, "Mở Zalux", "Open Zalux"));
+        let lbl_open = wide_nul(t(lang, "Mở Cilo", "Open Cilo"));
         let lbl_settings = wide_nul(t(lang, "Cài đặt", "Settings"));
         let lbl_quit = wide_nul(t(lang, "Thoát", "Quit"));
 
@@ -650,10 +650,10 @@ mod platform {
             return;
         };
         let _ = std::thread::Builder::new()
-            .name("zalux-win32-tray".into())
+            .name("cilo-win32-tray".into())
             .spawn(move || unsafe {
                 let hinst = GetModuleHandleW(ptr::null());
-                let class_name = wide_nul("ZaluxTrayMessageWindow");
+                let class_name = wide_nul("CiloTrayMessageWindow");
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(wnd_proc),
                     hInstance: hinst,
@@ -772,8 +772,8 @@ mod tests {
 
     #[test]
     fn window_title_with_badge() {
-        assert_eq!(window_title(0), "Zalux");
-        assert_eq!(window_title(3), "(3) Zalux");
+        assert_eq!(window_title(0), "Cilo");
+        assert_eq!(window_title(3), "(3) Cilo");
     }
 
     fn blank(size: usize) -> Vec<u8> {
@@ -905,7 +905,7 @@ mod tests {
     #[test]
     fn base_icon_sizes_and_badge_bake() {
         for size in [TRAY_ICON_SIZE, WINDOW_ICON_SIZE, 128] {
-            let (rgba, s) = base_icon_rgba(size).expect("decode zalux.png");
+            let (rgba, s) = base_icon_rgba(size).expect("decode cilo.png");
             assert_eq!(s, size);
             assert_eq!(rgba.len(), size * size * 4);
             assert!(rgba.chunks_exact(4).any(|p| p[3] > 0));

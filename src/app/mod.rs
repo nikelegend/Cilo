@@ -208,7 +208,7 @@ pub fn read_clipboard_media() -> Option<Vec<String>> {
                 image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
             {
                 let ts = crate::system::unix_ms();
-                let path = std::env::temp_dir().join(format!("zalux-paste-{ts}.png"));
+                let path = std::env::temp_dir().join(format!("cilo-paste-{ts}.png"));
                 if rgba.save(&path).is_ok() {
                     return Some(vec![path.to_string_lossy().into_owned()]);
                 }
@@ -240,7 +240,7 @@ pub fn read_clipboard_media() -> Option<Vec<String>> {
                         {
                             if !img_out.stdout.is_empty() {
                                 let ts = crate::system::unix_ms();
-                                let path = std::env::temp_dir().join(format!("zalux-paste-{ts}.png"));
+                                let path = std::env::temp_dir().join(format!("cilo-paste-{ts}.png"));
                                 if std::fs::write(&path, &img_out.stdout).is_ok() {
                                     return Some(vec![path.to_string_lossy().into_owned()]);
                                 }

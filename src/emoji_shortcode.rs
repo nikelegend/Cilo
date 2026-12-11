@@ -215,7 +215,7 @@ pub fn convert_instant_shortcode(draft: &str) -> Option<String> {
 }
 
 /// Đổi ngược các emoji cốt lõi của Zalo (khi gửi đi) sang mã emoticon gốc Zalo (`:o`, `:D`, `:))`,
-/// `/-heart`, `/-strong`, `:-h`, `:>`…) để cả Zalux lẫn Zalo Mobile/PC phía nhận đều hiển thị
+/// `/-heart`, `/-strong`, `:-h`, `:>`…) để cả Cilo lẫn Zalo Mobile/PC phía nhận đều hiển thị
 /// đúng bộ biểu cảm Zalo bản địa sắc nét.
 pub fn to_zalo_wire_emoticons(text: &str) -> String {
     const WIRE_MAP: &[(&str, &str)] = &[

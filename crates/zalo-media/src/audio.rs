@@ -203,8 +203,8 @@ context.modules = [
         audio.channels = 1
         audio.position = [ MONO ]
         capture.props  = { node.name = "@TAG@.capture" node.passive = true node.force-quantum = 256 @MIC@ }
-        source.props   = { node.name = "@TAG@_source" node.description = "Zalux call microphone (AEC)" node.force-quantum = 256 priority.session = 0 priority.driver = 0 }
-        sink.props     = { node.name = "@TAG@_sink" node.description = "Zalux call speaker (AEC reference)" node.force-quantum = 256 priority.session = 0 priority.driver = 0 }
+        source.props   = { node.name = "@TAG@_source" node.description = "Cilo call microphone (AEC)" node.force-quantum = 256 priority.session = 0 priority.driver = 0 }
+        sink.props     = { node.name = "@TAG@_sink" node.description = "Cilo call speaker (AEC reference)" node.force-quantum = 256 priority.session = 0 priority.driver = 0 }
         playback.props = { node.name = "@TAG@.playback" node.passive = true node.force-quantum = 256 @SPEAKER@ }
       }
     }
@@ -285,7 +285,7 @@ impl EchoCancel {
                 return None;
             }
             let tag = format!(
-                "zalux_ec_{}_{}",
+                "cilo_ec_{}_{}",
                 std::process::id(),
                 EC_SEQUENCE.fetch_add(1, Ordering::Relaxed)
             );
@@ -762,7 +762,7 @@ impl AudioEngine {
 
         let pref_input = normalize_pulse_device(input);
         let pref_output = normalize_pulse_device(output);
-        let noise_suppression = env_flag("ZALUX_CALL_NOISE_SUPPRESSION", false);
+        let noise_suppression = env_flag("CILO_CALL_NOISE_SUPPRESSION", false);
         let ec = Arc::new(Mutex::new(EchoCancel::start(
             &pref_input,
             &pref_output,
@@ -1471,7 +1471,7 @@ impl GroupAudioEngine {
 
         let pref_input = normalize_pulse_device(input);
         let pref_output = normalize_pulse_device(output);
-        let noise_suppression = env_flag("ZALUX_CALL_NOISE_SUPPRESSION", false);
+        let noise_suppression = env_flag("CILO_CALL_NOISE_SUPPRESSION", false);
         let ec = Arc::new(Mutex::new(EchoCancel::start(
             &pref_input,
             &pref_output,

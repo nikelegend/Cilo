@@ -236,7 +236,7 @@ impl VideoPlayer {
             let path_v = path.clone();
 
             std::thread::Builder::new()
-                .name("zalux-video-dec".to_string())
+                .name("cilo-video-dec".to_string())
                 .spawn(move || {
                     run_video_decode_loop(
                         path_v,
@@ -262,7 +262,7 @@ impl VideoPlayer {
             let path_a = path;
 
             std::thread::Builder::new()
-                .name("zalux-video-aud".to_string())
+                .name("cilo-video-aud".to_string())
                 .spawn(move || {
                     run_audio_decode_loop(
                         path_a,
@@ -481,7 +481,7 @@ fn run_video_decode_loop(
                 if let Ok(mut s) = shared_ref.lock() {
                     s.loading = false;
                     s.error = Some(format!(
-                        "Không tìm thấy ffmpeg (cài ffmpeg vào PATH hoặc đặt cạnh zalux-r): {e}"
+                        "Không tìm thấy ffmpeg (cài ffmpeg vào PATH hoặc đặt cạnh cilo): {e}"
                     ));
                 }
             }

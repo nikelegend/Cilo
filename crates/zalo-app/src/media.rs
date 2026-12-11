@@ -3000,7 +3000,7 @@ mod tests {
     #[test]
     fn media_from_rows_with_ts_detects_synced_files_and_links() {
         let dir = std::env::temp_dir().join(format!(
-            "zalux-media-sync-test-{}",
+            "cilo-media-sync-test-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -3025,8 +3025,8 @@ mod tests {
             ),
             (
                 "chat.recommended".to_string(),
-                "Zalux Docs".to_string(),
-                r#"{"title":"Zalux Docs","href":"https://example.com/docs","thumb":"https://example.com/icon.png"}"#.to_string(),
+                "Cilo Docs".to_string(),
+                r#"{"title":"Cilo Docs","href":"https://example.com/docs","thumb":"https://example.com/icon.png"}"#.to_string(),
                 1_700_000_002_000i64,
             ),
         ];
@@ -3039,7 +3039,7 @@ mod tests {
         let links = v["links"].as_array().unwrap();
         assert_eq!(links.len(), 1);
         assert_eq!(links[0]["host"], "example.com");
-        assert_eq!(links[0]["title"], "Zalux Docs");
+        assert_eq!(links[0]["title"], "Cilo Docs");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

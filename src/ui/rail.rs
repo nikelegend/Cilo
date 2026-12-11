@@ -1,4 +1,4 @@
-//! Thanh điều hướng dọc 64px bên trái của Zalux (GPUI).
+//! Thanh điều hướng dọc 64px bên trái của Cilo (GPUI).
 //!
 //! - Trên cùng: Avatar chính mình (`42×42` tròn + chấm online xanh `10px`) bấm mở thẻ hồ sơ cá nhân
 //!   qua `social_actions::open_person_card`.
@@ -7,7 +7,7 @@
 //!   1: Bạn bè (`UserPlus` — tự nạp danh bạ & lời mời khi bấm)
 //!   2: Thông báo (`Bell` + huy hiệu đỏ thông báo chưa xem — tự nạp thông báo khi bấm)
 //!   4: Thùng rác (`Trash` + huy hiệu phụ số tin trong thùng rác — tự làm mới bộ đệm khi bấm)
-//! - Dưới cùng: `flex_1()` spacer và duy nhất nút **Thiết lập Zalux** (`Settings`).
+//! - Dưới cùng: `flex_1()` spacer và duy nhất nút **Thiết lập Cilo** (`Settings`).
 
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -250,7 +250,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
     };
 
     let display_name = if me_name.trim().is_empty() {
-        "Zalux".to_string()
+        "Cilo".to_string()
     } else {
         me_name.clone()
     };
@@ -467,7 +467,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         },
     );
 
-    // Dưới cùng: duy nhất nút Thiết lập Zalux (42×42 bo 11px)
+    // Dưới cùng: duy nhất nút Thiết lập Cilo (42×42 bo 11px)
     // Khi có phiên bản mới: hiện chấm tròn tinh tế 8px góc trên-phải (viền cắt trùng nền rail),
     // bấm vào sẽ nhảy thẳng tới tab Hệ thống để cập nhật ngay.
     let st_settings = store.clone();

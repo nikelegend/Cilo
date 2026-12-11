@@ -408,14 +408,14 @@ fn show(req: &NotificationRequest) {
 
     let open_lbl = crate::i18n::tr("Mở hội thoại", "Open chat");
     let mut n = Notification::new();
-    n.appname("Zalux")
+    n.appname("Cilo")
         .summary(&req.title)
         .body(&req.body)
         .hint(Hint::Category("im.received".to_string()))
-        .hint(Hint::DesktopEntry("zalux-r".to_string()))
+        .hint(Hint::DesktopEntry("cilo".to_string()))
         .id(req.dbus_id)
         // Đăng ký cả "default" (click trực tiếp vào body notification) và "open-thread"
-        // (nút hành động) để bấm bất kỳ đâu cũng mở hội thoại và nổi Zalux lên trước.
+        // (nút hành động) để bấm bất kỳ đâu cũng mở hội thoại và nổi Cilo lên trước.
         .action("default", open_lbl)
         .action("open-thread", open_lbl);
 
@@ -439,7 +439,7 @@ fn show(req: &NotificationRequest) {
 #[cfg(not(target_os = "linux"))]
 fn show(req: &NotificationRequest) {
     let _ = notify_rust::Notification::new()
-        .appname("Zalux")
+        .appname("Cilo")
         .summary(&req.title)
         .body(&req.body)
         .show();
@@ -493,14 +493,14 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
             let accept_lbl = crate::i18n::t(lang, "Nghe máy", "Answer");
             let decline_lbl = crate::i18n::t(lang, "Từ chối", "Decline");
             let mut n = Notification::new();
-            n.appname("Zalux")
+            n.appname("Cilo")
                 .summary(&title)
                 .body(body)
                 .id(INCOMING_CALL_NOTIF_ID)
                 .timeout(Timeout::Never)
                 .hint(Hint::Urgency(Urgency::Critical))
                 .hint(Hint::Category("call.incoming".to_string()))
-                .hint(Hint::DesktopEntry("zalux-r".to_string()))
+                .hint(Hint::DesktopEntry("cilo".to_string()))
                 .hint(Hint::Resident(true))
                 .action("accept", accept_lbl)
                 .action("decline", decline_lbl);
@@ -546,7 +546,7 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
                 "Open the floating call window to answer or decline.",
             );
             let _ = notify_rust::Notification::new()
-                .appname("Zalux")
+                .appname("Cilo")
                 .summary(&title)
                 .body(body)
                 .show();
@@ -562,7 +562,7 @@ pub fn close_incoming_call_notification() {
             use notify_rust::{Notification, Timeout};
             // Gửi replace nhanh với timeout 1ms để đóng sạch banner Critical trên mọi DE.
             let _ = Notification::new()
-                .appname("Zalux")
+                .appname("Cilo")
                 .id(INCOMING_CALL_NOTIF_ID)
                 .summary("")
                 .body("")

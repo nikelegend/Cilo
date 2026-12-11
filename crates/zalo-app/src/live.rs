@@ -564,9 +564,9 @@ enum MsgBucket {
 
 /// Chuyển push WS thành sự kiện chat (tin mới, đã giao, đã xem, đang nhập).
 fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
-    // Debug push thô: ZALUX_WS_DEBUG=1 → in shape event (cmd, keys, số lượng)
+    // Debug push thô: CILO_WS_DEBUG=1 → in shape event (cmd, keys, số lượng)
     // để soi vì sao push nhóm/khác không tới.
-    if std::env::var_os("ZALUX_WS_DEBUG").is_some_and(|v| v == "1") {
+    if std::env::var_os("CILO_WS_DEBUG").is_some_and(|v| v == "1") {
         let data = v.get("data");
         let mut keys: Vec<String> = data
             .and_then(|d| d.as_object())

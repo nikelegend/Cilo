@@ -352,7 +352,7 @@ async fn debug_replay_official_via_reqwest() {
 
 fn load_session() -> (String, String, String) {
     let home = std::env::var("HOME").unwrap();
-    let p = format!("{home}/.local/share/me.zalo.lite.unofficial/session.json");
+    let p = format!("{home}/.local/share/io.cilo.Cilo/session.json");
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     (s("uid"), s("secret_key"), s("imei"))
@@ -465,7 +465,7 @@ async fn debug_production_wire() {
 #[ignore]
 async fn debug_threads_from_store() {
     let home = std::env::var("HOME").unwrap();
-    let p = format!("{home}/.local/share/me.zalo.lite.unofficial/session.json");
+    let p = format!("{home}/.local/share/io.cilo.Cilo/session.json");
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     let (uid, secret, imei, cookies) = (s("uid"), s("secret_key"), s("imei"), s("cookies"));
@@ -493,7 +493,7 @@ async fn debug_threads_from_store() {
 #[ignore]
 async fn debug_preview_payloads() {
     let home = std::env::var("HOME").unwrap();
-    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{home}/.local/share/me.zalo.lite.unofficial/session.json")).unwrap()).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{home}/.local/share/io.cilo.Cilo/session.json")).unwrap()).unwrap();
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     let (secret, imei, cookies) = (s("secret_key"), s("imei"), s("cookies"));
     let mut ctx = create_pc_context(None);
@@ -515,7 +515,7 @@ async fn debug_preview_payloads() {
 
 fn store_session() -> (String, String, String, serde_json::Value) {
     let home = std::env::var("HOME").unwrap();
-    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{home}/.local/share/me.zalo.lite.unofficial/session.json")).unwrap()).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{home}/.local/share/io.cilo.Cilo/session.json")).unwrap()).unwrap();
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     (s("secret_key"), s("imei"), s("cookies"), v.get("service_map").cloned().unwrap_or(serde_json::Value::Null))
 }
@@ -656,7 +656,7 @@ async fn debug_ws_frames() {
     let (secret, imei, cookies, _) = store_session();
     let _ = (secret, imei);
     let home = std::env::var("HOME").unwrap();
-    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{home}/.local/share/me.zalo.lite.unofficial/session.json")).unwrap()).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{home}/.local/share/io.cilo.Cilo/session.json")).unwrap()).unwrap();
     let ws = v.get("zpw_ws").and_then(|x| x.as_array()).unwrap();
     let base = ws[0].as_str().unwrap();
     let url = format!("{base}/?zpw_ver=690&zpw_type=23");

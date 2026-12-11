@@ -8236,7 +8236,7 @@ mod tests {
         let dir = TempDir::new("remembergroup");
         let db = Db::open(&dir.0).expect("open db");
         // Nguồn 1: getlg/v3 có đủ tên + sĩ số.
-        db.remember_group("2000000000000000001", "Dự án Zalux", "https://avt/g.jpg", 5);
+        db.remember_group("2000000000000000001", "Dự án Cilo", "https://avt/g.jpg", 5);
         // Nguồn 2: preload `isGroup` chỉ biết loại — không được xoá tên/sĩ số.
         db.remember_group("2000000000000000001", "", "", 0);
         // Nguồn 3: getmg-v2 trả sĩ số cập nhật.
@@ -8246,7 +8246,7 @@ mod tests {
             .into_iter()
             .find(|r| r.id == "2000000000000000001")
             .expect("nhóm phải vào registry hội thoại");
-        assert_eq!(row.name, "Dự án Zalux");
+        assert_eq!(row.name, "Dự án Cilo");
         assert_eq!(row.avatar, "https://avt/g.jpg");
         assert_eq!(row.member_count, 8, "sĩ số chỉ tăng, không hạ");
         assert_eq!(row.conv_type, "group");

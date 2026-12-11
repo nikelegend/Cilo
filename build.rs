@@ -1,9 +1,9 @@
 fn main() {
-    println!("cargo:rerun-if-changed=packaging/windows/zalux-r.rc");
-    println!("cargo:rerun-if-changed=assets/zalux.ico");
+    println!("cargo:rerun-if-changed=packaging/windows/cilo.rc");
+    println!("cargo:rerun-if-changed=assets/cilo.ico");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        embed_resource::compile("packaging/windows/zalux-r.rc", embed_resource::NONE)
+        embed_resource::compile("packaging/windows/cilo.rc", embed_resource::NONE)
             .manifest_optional()
             .unwrap();
     }

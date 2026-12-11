@@ -1,13 +1,13 @@
 [Desktop Entry]
 Type=Application
-Name=Zalux
+Name=Cilo
 GenericName=Zalo Messaging Client
 Comment=Lightweight native Rust desktop client for Zalo
-Exec=zalux-r %U
-Icon=zalux-r
+Exec=cilo %U
+Icon=cilo
 Terminal=false
 Categories=Network;InstantMessaging;Chat;
-Keywords=zalo;zalux;chat;messaging;call;
+Keywords=zalo;cilo;chat;messaging;call;
 StartupNotify=true
-StartupWMClass=zalux-r
+StartupWMClass=cilo
 X-GNOME-UsesNotifications=true

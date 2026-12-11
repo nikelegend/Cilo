@@ -1,4 +1,4 @@
-//! Hộp thoại Thiết lập Zalux trên GPUI (5 tab:
+//! Hộp thoại Thiết lập Cilo trên GPUI (5 tab:
 //! Chung · Riêng tư · Âm thanh · Phản hồi nhanh · Hệ thống) + modal Đồng bộ lịch sử.
 
 use std::path::PathBuf;
@@ -201,7 +201,7 @@ fn kbd_chip(keys: &'static str, label: &'static str, pal: Palette) -> AnyElement
 fn footer_link(
     id: &'static str,
     label: &'static str,
-    url: &'static str,
+    url: String,
     pal: Palette,
 ) -> AnyElement {
     div()
@@ -217,7 +217,7 @@ fn footer_link(
         .active(move |s| s.opacity(0.75))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
-            open_external(url);
+            open_external(&url);
         })
         .child(label)
         .into_any_element()
@@ -1003,8 +1003,8 @@ impl SettingsModalView {
                 ),
                 t(
                     lang,
-                    "Vẫn bắn thông báo khi Zalux đang hiện phía trước",
-                    "Send alerts even when Zalux is in foreground",
+                    "Vẫn bắn thông báo khi Cilo đang hiện phía trước",
+                    "Send alerts even when Cilo is in foreground",
                 ),
                 cfg.notify_when_focused,
                 !cfg.notifications,
@@ -1315,8 +1315,8 @@ impl SettingsModalView {
                             .text_color(pal.text2)
                             .child(t(
                                 lang,
-                                "Các tuỳ chọn này chỉ áp dụng cho Zalux trên máy tính, không đổi cài đặt Zalo điện thoại.",
-                                "These shields apply locally inside Zalux on desktop without modifying your Zalo mobile settings.",
+                                "Các tuỳ chọn này chỉ áp dụng cho Cilo trên máy tính, không đổi cài đặt Zalo điện thoại.",
+                                "These shields apply locally inside Cilo on desktop without modifying your Zalo mobile settings.",
                             )),
                     ),
             )
@@ -2040,7 +2040,7 @@ impl SettingsModalView {
         upd: &UpdateState,
         pal: Palette,
     ) -> AnyElement {
-        let logo_el: AnyElement = if let Some(logo) = media_cache::zalux_logo() {
+        let logo_el: AnyElement = if let Some(logo) = media_cache::cilo_logo() {
             div()
                 .size(px(40.0))
                 .rounded(px(10.0))
@@ -2067,7 +2067,8 @@ impl SettingsModalView {
         };
 
         let cur_ver = format!("v{}", updater::CURRENT_VERSION);
-        let has_notice = upd.has_update_notice();
+        let updates_enabled = updater::updates_enabled();
+        let has_notice = updates_enabled && upd.has_update_notice();
         let can_self_replace = upd.install_kind.can_self_replace();
 
         let (status_text, status_color, progress_ratio, notes_line, release_url_opt): (
@@ -2076,7 +2077,21 @@ impl SettingsModalView {
             Option<f32>,
             Option<String>,
             Option<String>,
-        ) = match &upd.phase {
+        ) = if !updates_enabled {
+            (
+                t(
+                    lang,
+                    "Tự cập nhật đã tắt trong bản dựng này",
+                    "Auto-update is disabled in this build",
+                )
+                .to_string(),
+                pal.muted,
+                None,
+                None,
+                None,
+            )
+        } else {
+            match &upd.phase {
             UpdatePhase::Idle => (
                 t(
                     lang,
@@ -2194,13 +2209,17 @@ impl SettingsModalView {
                 (text, pal.accent_fg, Some(1.0), None, None)
             }
             UpdatePhase::Error(err) => (err.clone(), pal.danger, None, None, None),
+        }
         };
 
         let st_check = self.store.clone();
         let st_dl = self.store.clone();
         let st_apply = self.store.clone();
 
-        let action_el: AnyElement = match &upd.phase {
+        let action_el: Option<AnyElement> = if !updates_enabled {
+            None
+        } else {
+            Some(match &upd.phase {
             UpdatePhase::Checking => div()
                 .px(px(11.0))
                 .py(px(7.0))
@@ -2335,6 +2354,7 @@ impl SettingsModalView {
                     .child(label)
                     .into_any_element()
             }
+        })
         };
 
         // Tầng 1: Hero Card Phiên bản & Cập nhật
@@ -2376,7 +2396,7 @@ impl SettingsModalView {
                                             .text_size(px(14.5))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(pal.text)
-                                            .child("Zalux"),
+                                            .child("Cilo"),
                                     )
                                     .child(pill_badge(
                                         cur_ver,
@@ -2400,7 +2420,7 @@ impl SettingsModalView {
                                     .child(status_text),
                             ),
                     )
-                    .child(action_el),
+                    .when_some(action_el, |row, el| row.child(el)),
             );
 
         if let Some(ratio) = progress_ratio {
@@ -2470,7 +2490,7 @@ impl SettingsModalView {
         let st_upd = self.store.clone();
 
         // Tầng 2: Khối gộp công tắc Hệ thống (1 khung, kẻ mảnh line_soft)
-        let system_group = div()
+        let mut system_group = div()
             .w_full()
             .rounded(px(12.0))
             .bg(pal.surface)
@@ -2489,18 +2509,19 @@ impl SettingsModalView {
                 ),
                 t(
                     lang,
-                    "Tự mở Zalux khi bạn đăng nhập máy tính",
-                    "Launch Zalux automatically when you sign in",
+                    "Tự mở Cilo khi bạn đăng nhập máy tính",
+                    "Launch Cilo automatically when you sign in",
                 ),
                 cfg.autostart,
                 false,
-                false,
+                !updates_enabled,
                 pal,
                 move |v, window, cx| {
                     apply_shell_patch(&st_auto, json!({ "autostart": v }), Some(window), cx);
                 },
-            ))
-            .child(grouped_toggle_row(
+            ));
+        if updates_enabled {
+            system_group = system_group.child(grouped_toggle_row(
                 "set-sys-autocheck",
                 IconKind::RotateCw,
                 t(
@@ -2526,6 +2547,7 @@ impl SettingsModalView {
                     );
                 },
             ));
+        }
 
         // Tầng 2b: Phím tắt gọn dạng kbd chips
         let shortcuts_card = div()
@@ -2553,8 +2575,8 @@ impl SettingsModalView {
                 pal,
             ));
 
-        // Tầng 3: Footer gọn — hàng link (3) nằm trên dòng disclaimer (4)
-        let footer = div()
+        // Tầng 3: Footer gọn — chỉ hiện hàng link GitHub khi đã cấu hình repo phát hành
+        let mut footer = div()
             .w_full()
             .pt(px(12.0))
             .border_t_1()
@@ -2562,40 +2584,46 @@ impl SettingsModalView {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(5.0))
-            .child(
+            .gap(px(5.0));
+        if let (Some(gh_url), Some(rel_url), Some(iss_url)) = (
+            updater::github_url(),
+            updater::releases_url(),
+            updater::issues_url(),
+        ) {
+            footer = footer.child(
                 div()
                     .flex()
                     .items_center()
                     .justify_center()
                     .gap(px(6.0))
-                    .child(footer_link("set-sys-link-gh", "GitHub", updater::GITHUB_URL, pal))
+                    .child(footer_link("set-sys-link-gh", "GitHub", gh_url, pal))
                     .child(div().text_size(px(11.0)).text_color(pal.faint).child("·"))
                     .child(footer_link(
                         "set-sys-link-rel",
                         t(lang, "Ghi chú phát hành", "Release notes"),
-                        updater::RELEASES_URL,
+                        rel_url,
                         pal,
                     ))
                     .child(div().text_size(px(11.0)).text_color(pal.faint).child("·"))
                     .child(footer_link(
                         "set-sys-link-issues",
                         t(lang, "Báo lỗi", "Report issue"),
-                        updater::ISSUES_URL,
+                        iss_url,
                         pal,
                     )),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(pal.faint)
-                    .text_center()
-                    .child(t(
-                        lang,
-                        "Zalux là dự án độc lập, không liên kết với VNG / Zalo.",
-                        "Zalux is an independent project, not affiliated with VNG / Zalo.",
-                    )),
             );
+        }
+        let footer = footer.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(pal.faint)
+                .text_center()
+                .child(t(
+                    lang,
+                    "Cilo là dự án độc lập, không liên kết với VNG / Zalo.",
+                    "Cilo is an independent project, not affiliated with VNG / Zalo.",
+                )),
+        );
 
         div()
             .w_full()
@@ -2687,7 +2715,7 @@ impl Render for SettingsModalView {
             this.close(cx);
         });
 
-        let header_logo: AnyElement = if let Some(logo) = media_cache::zalux_logo() {
+        let header_logo: AnyElement = if let Some(logo) = media_cache::cilo_logo() {
             img(ImageSource::Render(logo))
                 .size(px(28.0))
                 .rounded(px(7.0))
@@ -2732,7 +2760,7 @@ impl Render for SettingsModalView {
                             .text_size(px(15.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(pal.text)
-                            .child(t(lang, "Thiết lập Zalux", "Zalux Settings")),
+                            .child(t(lang, "Thiết lập Cilo", "Cilo Settings")),
                     ),
             )
             .child(

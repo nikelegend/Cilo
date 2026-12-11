@@ -29,7 +29,7 @@ static SHARED: OnceLock<Shared> = OnceLock::new();
 fn shared() -> &'static Shared {
     SHARED.get_or_init(|| {
         let dir =
-            zalo_app::default_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("zalux-r"));
+            zalo_app::default_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("cilo"));
         let (tx, rx) = unbounded_channel();
         let shell_tx = tx.clone();
         let core = AppCore::new(dir, tx).expect("khoi tao AppCore that bai");
@@ -1662,7 +1662,7 @@ pub fn message_from_row(v: &Value) -> Message {
                 detail: if !caption.is_empty() { caption } else { raw_desc },
             });
         }
-        // `share.file` (nhận từ Zalo khác) và `chat.file` (Zalux tự gửi qua
+        // `share.file` (nhận từ Zalo khác) và `chat.file` (Cilo tự gửi qua
         // upload) cùng shape content `{href, title, params}` — trước đây thiếu
         // `chat.file` → rơi text thô "[Tệp]". `chat.video` đi nhánh media trên.
         "share.file" | "chat.file" => {
@@ -5623,7 +5623,7 @@ pub struct RecentSticker {
     pub kind: i64,
 }
 
-/// File `zalux-packs.json` v2: bộ đã lưu + sticker gần đây.
+/// File `cilo-packs.json` v2: bộ đã lưu + sticker gần đây.
 /// Bản cũ là mảng `Vec<StickerPack>` — `packs_file_from_json` đọc được cả hai.
 #[derive(Clone, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct PacksFile {
@@ -5633,7 +5633,7 @@ pub struct PacksFile {
     pub recent: Vec<RecentSticker>,
 }
 
-/// Parse nội dung `zalux-packs.json`: chấp nhận mảng cũ (chỉ packs) hoặc
+/// Parse nội dung `cilo-packs.json`: chấp nhận mảng cũ (chỉ packs) hoặc
 /// object v2 (`{packs, recent}`). Trả `None` khi file rỗng/hỏng hoàn toàn.
 pub fn packs_file_from_json(txt: &str) -> Option<PacksFile> {
     let v = serde_json::from_str::<Value>(txt).ok()?;
@@ -5671,11 +5671,11 @@ fn valid_packs(packs: Vec<StickerPack>) -> Vec<StickerPack> {
 fn packs_file() -> Option<std::path::PathBuf> {
     if let Some(st) = SHARED.get() {
         let dir = st.core.account_data_dir();
-        return Some(dir.join("zalux-packs.json"));
+        return Some(dir.join("cilo-packs.json"));
     }
     zalo_app::default_data_dir()
         .ok()
-        .map(|d| d.join("zalux-packs.json"))
+        .map(|d| d.join("cilo-packs.json"))
 }
 
 fn read_packs_file() -> PacksFile {
@@ -6792,7 +6792,7 @@ fn map_candidates() -> Vec<std::path::PathBuf> {
         if let Some(d) = exe.parent() {
             out.push(d.join("ui/assets/emoji-map.json"));
             if let Some(p) = d.parent() {
-                out.push(p.join("share/zalux-r/ui/assets/emoji-map.json"));
+                out.push(p.join("share/cilo/ui/assets/emoji-map.json"));
                 out.push(p.join("ui/assets/emoji-map.json"));
             }
         }
@@ -7790,14 +7790,14 @@ mod tests {
     #[test]
     fn thread_parse_member_count_and_group_flags() {
         let v = json!({
-            "id": "2000000000000000001", "name": "Dự án Zalux", "last": "họp lúc 9h",
+            "id": "2000000000000000001", "name": "Dự án Cilo", "last": "họp lúc 9h",
             "group": true, "member": 7, "unread": 2, "lastTs": 1,
             "pinned": false, "muted": false, "hidden": false,
         });
         let t = thread_from_value(&v, &[], &[]);
         assert!(t.group);
         assert_eq!(t.member, 7, "sĩ số persist phải đi tới header nhóm");
-        assert_eq!(t.name, "Dự án Zalux");
+        assert_eq!(t.name, "Dự án Cilo");
         assert!(!t.oa && !t.cloud && !t.derived);
         // Ghim theo prefix `g` cho nhóm (server pin list dùng `g<gid>`).
         let t = thread_from_value(&v, &["g2000000000000000001".to_string()], &[]);

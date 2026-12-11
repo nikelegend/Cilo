@@ -10,12 +10,12 @@ description: Security, at-rest encryption, auto-updater integrity, GPL-3.0-only 
 - Keep hidden-conversation PIN verification off the UI thread (Argon2id) and fail closed on invalid/missing state.
 
 ## 2. Auto-Updater Integrity (`src/system/updater.rs`)
-- Allow downloads **strictly over HTTPS** from `https://github.com/todo-laterx/zalux-r/releases/` and GitHub's official release asset hosts.
-- Verify `SHA-256` checksums on every downloaded package, and enforce `Ed25519` signature verification via `ring` whenever `ZALUX_UPDATER_PUBKEY` is embedded at build time.
+- Allow downloads **strictly over HTTPS** from `https://github.com/your-org/cilo/releases/` and GitHub's official release asset hosts.
+- Verify `SHA-256` checksums on every downloaded package, and enforce `Ed25519` signature verification via `ring` whenever `CILO_UPDATER_PUBKEY` is embedded at build time.
 - Perform atomic replacement only for user-writable installs (AppImage, portable binary, macOS `.app`); never attempt unprivileged writes to system package paths (`/usr/bin`, `/opt`, `/nix`).
 
 ## 3. Licensing, Trademark & Anti-Abuse
 - All workspace crates are licensed under **`GPL-3.0-only`** (`LICENSE`). Preserve GPL-3.0 headers/metadata across all crates.
-- Respect `TRADEMARK.md`: "Zalux" and official icons are protected project marks; public forks with behavioral modifications must rebrand.
+- Respect `TRADEMARK.md`: "Cilo" and official icons are protected project marks; public forks with behavioral modifications must rebrand.
 - **Anti-Abuse:** Reject features or patches intended for bulk messaging, spam automation, or multi-account farming.
-- **Independent disclaimer:** Always preserve clear disclosure that Zalux is an independent community project not affiliated with VNG / Zalo.
+- **Independent disclaimer:** Always preserve clear disclosure that Cilo is an independent community project not affiliated with VNG / Zalo.

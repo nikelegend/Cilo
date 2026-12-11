@@ -2302,13 +2302,13 @@ impl AppCore {
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
             .collect();
         let fname = if clean_name.is_empty() {
-            format!("zalux-cloud-{}.jpg", now_millis())
+            format!("cilo-cloud-{}.jpg", now_millis())
         } else {
             // Giữ tên gốc — "My Documents" hiển thị đúng tên file người dùng gửi.
             clean_name
         };
         let tmp_dir = std::env::temp_dir().join(format!(
-            "zalux-cloud-upload-{}-{}",
+            "cilo-cloud-upload-{}-{}",
             std::process::id(),
             now_millis()
         ));
@@ -3859,7 +3859,7 @@ impl AppCore {
             &json!({
                 "time": now_s,
                 "imei": parts.imei,
-                "computer_name": "Zalux Linux",
+                "computer_name": "Cilo Linux",
                 "language": "vi",
             }),
             Some(&parts.cookies),
@@ -5368,7 +5368,7 @@ impl AppCore {
             enc_q
         );
 
-        let boundary = format!("----ZaluxAvatar{}", client_id);
+        let boundary = format!("----CiloAvatar{}", client_id);
         let mut body = Vec::with_capacity(jpeg.len() + 256);
         body.extend_from_slice(
             format!(
@@ -5466,7 +5466,7 @@ impl AppCore {
             enc_q
         );
 
-        let boundary = format!("----ZaluxGroupAvatar{}", ts);
+        let boundary = format!("----CiloGroupAvatar{}", ts);
         let mut body = Vec::with_capacity(jpeg_bytes.len() + 256);
         body.extend_from_slice(
             format!(
@@ -9603,7 +9603,7 @@ mod tests {
     fn missing_group_name_ids_detects_fallbacks_only() {
         let out = vec![
             // Nhóm với tên thật → không cần backfill.
-            json!({"id": "g1", "name": "Dự án Zalux", "group": true}),
+            json!({"id": "g1", "name": "Dự án Cilo", "group": true}),
             // Nhóm fallback "Nhóm <id>" (derived registry) → cần backfill.
             json!({"id": "2000000000000000001", "name": "Nhóm 2000000000000000001", "group": true}),
             // Nhóm từ getlg thất bại tên = id → cần backfill.
@@ -9986,7 +9986,7 @@ mod tests {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "zalux-merge-{tag}-{}-{n}",
+            "cilo-merge-{tag}-{}-{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -10009,7 +10009,7 @@ mod tests {
         // registry hội thoại phải giữ tên/avatar/sĩ số đã persist qua
         // getlg/v3 + getmg-v2, `threads()` render đúng ngay từ lượt đầu.
         let (db, dir) = temp_db("group-identity");
-        db.remember_group("2000000000000000001", "Dự án Zalux", "https://avt/z.png", 7);
+        db.remember_group("2000000000000000001", "Dự án Cilo", "https://avt/z.png", 7);
         db.update_conversation_last(
             "2000000000000000001",
             "group",
@@ -10037,7 +10037,7 @@ mod tests {
             .find(|t| t["id"] == "2000000000000000001")
             .expect("nhóm phải hiện trong threads");
         assert_eq!(t["group"], true);
-        assert_eq!(t["name"], "Dự án Zalux");
+        assert_eq!(t["name"], "Dự án Cilo");
         assert_eq!(t["avatar"], "https://avt/z.png");
         assert_eq!(t["member"], 7);
         assert_eq!(t["last"], "họp lúc 9h");
@@ -11062,7 +11062,7 @@ mod group_info_tests {
     #[test]
     fn collect_getlg_groups_leaves_last_empty_and_extracts_member_avatars() {
         let dir = std::env::temp_dir().join(format!(
-            "zalux-getlg-{}-{}",
+            "cilo-getlg-{}-{}",
             std::process::id(),
             super::now_millis()
         ));
@@ -11128,7 +11128,7 @@ mod group_info_tests {
     #[test]
     fn friend_rows_and_merge_set_is_friend_and_overlay_member_avatars() {
         let dir = std::env::temp_dir().join(format!(
-            "zalux-isfriend-{}-{}",
+            "cilo-isfriend-{}-{}",
             std::process::id(),
             super::now_millis()
         ));
@@ -11638,7 +11638,7 @@ mod live_debug_tests {
             let cid = cloud_t["id"].as_str().unwrap_or("");
             println!("[smoke] testing write/quote/react/recall on self-cloud thread={cid}");
             let s1 = core
-                .send_text(cid, "[zalux-smoke] ping")
+                .send_text(cid, "[cilo-smoke] ping")
                 .await
                 .expect("send_text on self-cloud");
             let ec1 = s1.pointer("/msg/error_code").and_then(Value::as_i64).unwrap_or(-1);
@@ -11668,10 +11668,10 @@ mod live_debug_tests {
                 "cliMsgId": cli1,
                 "cliMsgType": "webchat",
                 "ts": now_millis(),
-                "msg": "[zalux-smoke] ping",
+                "msg": "[cilo-smoke] ping",
             });
             let s2 = core
-                .send_text_with(cid, "[zalux-smoke] quote reply", Some(q_obj), None)
+                .send_text_with(cid, "[cilo-smoke] quote reply", Some(q_obj), None)
                 .await
                 .expect("send_text_with quote on self-cloud");
             let ec2 = s2.pointer("/msg/error_code").and_then(Value::as_i64).unwrap_or(-1);

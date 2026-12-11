@@ -1,4 +1,4 @@
-//! Hệ thống giao diện và bảng màu chủ đề cho Zalux (GPUI).
+//! Hệ thống giao diện và bảng màu chủ đề cho Cilo (GPUI).
 //!
 //! Hỗ trợ đầy đủ 2 bảng màu **Obsidian Dark** và **Light**, chuyển đổi tức thì
 //! cùng với đồng bộ `gpui_component::ThemeMode`.
@@ -20,7 +20,7 @@ pub fn hexa(v: u32, a: f32) -> Hsla {
     c.into()
 }
 
-/// Bảng màu toàn cục Zalux (Obsidian Dark & Light).
+/// Bảng màu toàn cục Cilo (Obsidian Dark & Light).
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub is_dark: bool,

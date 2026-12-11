@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Generate latest.json + SHA256SUMS.txt for Zalux Rush auto-updater.
+"""Generate latest.json + SHA256SUMS.txt for Cilo auto-updater.
 
 Usage:
     python3 scripts/generate-latest-json.py \
         --version 1.0.0 \
-        --repo todo-laterx/zalux-r \
+        --repo your-org/cilo \
         --assets-dir release-assets \
         --notes "Release summary..."
 
@@ -77,7 +77,7 @@ def match_platform_key(filename: str) -> Optional[str]:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", required=True)
-    parser.add_argument("--repo", default="todo-laterx/zalux-r")
+    parser.add_argument("--repo", default="your-org/cilo")
     parser.add_argument("--assets-dir", required=True)
     parser.add_argument("--notes", default="")
     args = parser.parse_args()

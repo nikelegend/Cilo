@@ -1,13 +1,20 @@
-//! Bộ tự cập nhật thuần Rust (Phương án 1) cho Zalux đa nền tảng (Linux / Windows / macOS).
+//! Bộ tự cập nhật thuần Rust (Phương án 1) cho Cilo đa nền tảng (Linux / Windows / macOS).
 //!
-//! Quy trình an toàn:
-//! 1. Đọc `latest.json` từ GitHub Releases (`todo-laterx/zalux-r`), có fallback nhẹ sang
+//! **Mặc định TẮT hoàn toàn.** Bộ cập nhật chỉ bật khi binary được biên dịch với CẢ HAI biến
+//! môi trường lúc build:
+//! - `CILO_GITHUB_REPO` (`owner/repo` của repo phát hành Cilo, ví dụ `my-org/cilo`);
+//! - `CILO_UPDATER_PUBKEY` (khoá công khai Ed25519 Base64 để xác thực gói tải về).
+//!
+//! Thiếu một trong hai → không có bất kỳ request mạng nào tới GitHub, nút kiểm tra bị vô hiệu
+//! và các liên kết GitHub trong Cài đặt bị ẩn. Không còn đường dẫn nào trỏ về repo Zalux gốc.
+//!
+//! Quy trình an toàn (khi đã bật):
+//! 1. Đọc `latest.json` từ GitHub Releases (`CILO_GITHUB_REPO`), có fallback nhẹ sang
 //!    GitHub Releases API nếu bản phát hành chưa kèm `latest.json`.
 //! 2. So sánh phiên bản theo chuẩn SemVer (`semver::Version`).
 //! 3. Tải bản đầy đủ cho đúng OS/kiến trúc vào thư mục tạm (`<data_dir>/updates/`) với tiến
 //!    trình streaming và chỉ chấp nhận URL HTTPS thuộc GitHub Releases.
-//! 4. Xác thực `SHA-256` (bắt buộc khi manifest có `sha256`) và chữ ký số `Ed25519` qua `ring`
-//!    (bắt buộc khi binary có nhúng `ZALUX_UPDATER_PUBKEY`).
+//! 4. Xác thực `SHA-256` và chữ ký số `Ed25519` qua `ring` (cả hai đều bắt buộc).
 //! 5. Thay thế nguyên khối (atomic swap) theo đúng cơ chế từng hệ điều hành rồi khởi động lại:
 //!    - Linux AppImage / Portable: `chmod +x` → POSIX `rename()` → spawn tiến trình mới.
 //!    - Linux cài gói hệ thống (`/usr/bin` từ `.deb`/`.rpm`): tự phát hiện không ghi đè trực tiếp
@@ -28,20 +35,69 @@ use sha2::{Digest, Sha256};
 
 use crate::system::window_state;
 
-pub const GITHUB_REPO: &str = "todo-laterx/zalux-r";
-pub const GITHUB_URL: &str = "https://github.com/todo-laterx/zalux-r";
-pub const RELEASES_URL: &str = "https://github.com/todo-laterx/zalux-r/releases";
-pub const ISSUES_URL: &str = "https://github.com/todo-laterx/zalux-r/issues";
-pub const LATEST_MANIFEST_URL: &str =
-    "https://github.com/todo-laterx/zalux-r/releases/latest/download/latest.json";
-pub const LATEST_API_URL: &str =
-    "https://api.github.com/repos/todo-laterx/zalux-r/releases/latest";
-
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Repo GitHub phát hành Cilo (`owner/repo`), nhúng lúc biên dịch qua `CILO_GITHUB_REPO`.
+/// Không có giá trị mặc định: build cục bộ sẽ không bao giờ liên hệ GitHub.
+const EMBEDDED_GITHUB_REPO: Option<&str> = option_env!("CILO_GITHUB_REPO");
+
 /// Khoá công khai Ed25519 (32 byte, mã hoá Base64 chuẩn) được nhúng lúc CI build release
-/// thông qua biến môi trường biên dịch `ZALUX_UPDATER_PUBKEY`.
-pub const EMBEDDED_PUBKEY_B64: Option<&str> = option_env!("ZALUX_UPDATER_PUBKEY");
+/// thông qua biến môi trường biên dịch `CILO_UPDATER_PUBKEY`.
+pub const EMBEDDED_PUBKEY_B64: Option<&str> = option_env!("CILO_UPDATER_PUBKEY");
+
+/// `owner/repo` hợp lệ: đúng 1 dấu `/`, chỉ gồm `[A-Za-z0-9._-]`.
+fn is_valid_repo_slug(slug: &str) -> bool {
+    let mut parts = slug.split('/');
+    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    ok(owner) && ok(name)
+}
+
+/// Repo phát hành đã cấu hình (nếu có và hợp lệ).
+pub fn github_repo() -> Option<&'static str> {
+    EMBEDDED_GITHUB_REPO
+        .map(str::trim)
+        .filter(|s| is_valid_repo_slug(s))
+}
+
+fn embedded_pubkey() -> Option<&'static str> {
+    EMBEDDED_PUBKEY_B64.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Bộ tự cập nhật chỉ hoạt động khi có cả repo phát hành lẫn khoá Ed25519.
+pub fn updates_enabled() -> bool {
+    github_repo().is_some() && embedded_pubkey().is_some()
+}
+
+pub fn github_url() -> Option<String> {
+    github_repo().map(|r| format!("https://github.com/{r}"))
+}
+
+pub fn releases_url() -> Option<String> {
+    github_repo().map(|r| format!("https://github.com/{r}/releases"))
+}
+
+pub fn issues_url() -> Option<String> {
+    github_repo().map(|r| format!("https://github.com/{r}/issues"))
+}
+
+fn latest_manifest_url(repo: &str) -> String {
+    format!("https://github.com/{repo}/releases/latest/download/latest.json")
+}
+
+fn latest_api_url(repo: &str) -> String {
+    format!("https://api.github.com/repos/{repo}/releases/latest")
+}
+
+const UPDATES_DISABLED_MSG: &str =
+    "Tự cập nhật đã tắt trong bản dựng này (thiếu CILO_GITHUB_REPO / CILO_UPDATER_PUBKEY)";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallKind {
@@ -49,9 +105,9 @@ pub enum InstallKind {
     LinuxAppImage(PathBuf),
     /// Binary chạy độc lập nằm trong thư mục user có quyền ghi (Linux portable hoặc Windows `.exe`).
     PortableBinary(PathBuf),
-    /// Cài đặt cấp hệ thống (vd `/usr/bin/zalux-r` từ `.deb`/`.rpm`/AUR) — không tự ghi đè.
+    /// Cài đặt cấp hệ thống (vd `/usr/bin/cilo` từ `.deb`/`.rpm`/AUR) — không tự ghi đè.
     SystemPackage,
-    /// macOS chạy bên trong bundle `Zalux.app`.
+    /// macOS chạy bên trong bundle `Cilo.app`.
     MacAppBundle(PathBuf),
 }
 
@@ -265,7 +321,7 @@ pub fn detect_install_kind() -> InstallKind {
 
 #[cfg(target_os = "macos")]
 fn find_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
-    // .../Zalux.app/Contents/MacOS/zalux-r -> .../Zalux.app
+    // .../Cilo.app/Contents/MacOS/cilo -> .../Cilo.app
     let macos_dir = exe.parent()?;
     if macos_dir.file_name()?.to_str()? != "MacOS" {
         return None;
@@ -286,7 +342,7 @@ fn is_parent_writable(target: &Path) -> bool {
     let Some(parent) = target.parent() else {
         return false;
     };
-    let probe = parent.join(format!(".zalux-write-probe-{}", std::process::id()));
+    let probe = parent.join(format!(".cilo-write-probe-{}", std::process::id()));
     match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -307,7 +363,7 @@ pub fn cleanup_stale_update_files() {
         if old.exists() {
             let _ = fs::remove_file(&old);
         }
-        let tmp = append_suffix(&exe, ".zalux-update.tmp");
+        let tmp = append_suffix(&exe, ".cilo-update.tmp");
         if tmp.exists() {
             let _ = fs::remove_file(&tmp);
         }
@@ -359,8 +415,18 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     cand > cur
 }
 
-/// Chỉ cho phép tải gói cập nhật qua HTTPS từ GitHub Releases hợp lệ của repo Zalux.
+/// Chỉ cho phép tải gói cập nhật qua HTTPS từ GitHub Releases hợp lệ của repo Cilo đã cấu hình.
 pub fn is_allowed_download_url(raw: &str) -> bool {
+    let Some(repo) = github_repo() else {
+        return false;
+    };
+    is_allowed_download_url_for_repo(raw, repo)
+}
+
+fn is_allowed_download_url_for_repo(raw: &str, repo: &str) -> bool {
+    if !is_valid_repo_slug(repo) {
+        return false;
+    }
     let Ok(url) = reqwest::Url::parse(raw.trim()) else {
         return false;
     };
@@ -372,7 +438,7 @@ pub fn is_allowed_download_url(raw: &str) -> bool {
     };
     let host_lc = host.to_ascii_lowercase();
     if host_lc == "github.com" {
-        let prefix = format!("/{GITHUB_REPO}/releases/");
+        let prefix = format!("/{repo}/releases/");
         return url.path().starts_with(&prefix);
     }
     matches!(
@@ -425,6 +491,17 @@ pub fn verify_ed25519_signature(
 }
 
 pub fn parse_manifest(raw_json: &str, platform_key: &str) -> Result<UpdateRelease, String> {
+    let Some(repo) = github_repo() else {
+        return Err(UPDATES_DISABLED_MSG.into());
+    };
+    parse_manifest_for_repo(raw_json, platform_key, repo)
+}
+
+fn parse_manifest_for_repo(
+    raw_json: &str,
+    platform_key: &str,
+    repo: &str,
+) -> Result<UpdateRelease, String> {
     let manifest: ManifestFile = serde_json::from_str(raw_json)
         .map_err(|e| format!("Không đọc được manifest cập nhật: {e}"))?;
     let version = normalize_version(&manifest.version).to_string();
@@ -432,14 +509,14 @@ pub fn parse_manifest(raw_json: &str, platform_key: &str) -> Result<UpdateReleas
         return Err(format!("Phiên bản trong manifest không hợp lệ: {}", manifest.version));
     }
     let release_url = if manifest.release_url.trim().is_empty() {
-        format!("{RELEASES_URL}/tag/v{version}")
+        format!("https://github.com/{repo}/releases/tag/v{version}")
     } else {
         manifest.release_url.trim().to_string()
     };
 
     let plat = manifest.platforms.get(platform_key);
     let (asset_url, sha256, signature, size_bytes) = if let Some(p) = plat {
-        if !is_allowed_download_url(&p.url) {
+        if !is_allowed_download_url_for_repo(&p.url, repo) {
             return Err("Đường dẫn tải gói cập nhật không thuộc GitHub Releases hợp lệ".into());
         }
         (
@@ -495,17 +572,17 @@ fn compact_release_notes(raw: &str) -> String {
 
 fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .user_agent(format!("zalux-r/{CURRENT_VERSION}"))
+        .user_agent(format!("cilo/{CURRENT_VERSION}"))
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| format!("Không khởi tạo được HTTP client: {e}"))
 }
 
-/// Cho phép ghi đè URL manifest bằng `ZALUX_UPDATE_MANIFEST_URL` khi test bản build nội bộ
+/// Cho phép ghi đè URL manifest bằng `CILO_UPDATE_MANIFEST_URL` khi test bản build nội bộ
 /// (chỉ chấp nhận `https://` hoặc `http://127.0.0.1` / `http://localhost`).
-fn effective_manifest_url() -> String {
-    if let Ok(custom) = std::env::var("ZALUX_UPDATE_MANIFEST_URL") {
+fn effective_manifest_url(repo: &str) -> String {
+    if let Ok(custom) = std::env::var("CILO_UPDATE_MANIFEST_URL") {
         let u = custom.trim();
         if u.starts_with("https://")
             || u.starts_with("http://127.0.0.1")
@@ -514,14 +591,20 @@ fn effective_manifest_url() -> String {
             return u.to_string();
         }
     }
-    LATEST_MANIFEST_URL.to_string()
+    latest_manifest_url(repo)
 }
 
 /// Kiểm tra phiên bản mới từ `latest.json` (fallback nhẹ sang GitHub Releases API khi 404).
 pub async fn check_for_updates() -> Result<CheckOutcome, String> {
+    if !updates_enabled() {
+        return Err(UPDATES_DISABLED_MSG.into());
+    }
+    let Some(repo) = github_repo() else {
+        return Err(UPDATES_DISABLED_MSG.into());
+    };
     let client = build_http_client(Duration::from_secs(15))?;
     let plat_key = current_platform_key();
-    let manifest_url = effective_manifest_url();
+    let manifest_url = effective_manifest_url(repo);
 
     let resp = client
         .get(&manifest_url)
@@ -535,7 +618,7 @@ pub async fn check_for_updates() -> Result<CheckOutcome, String> {
             .text()
             .await
             .map_err(|e| format!("Lỗi đọc manifest cập nhật: {e}"))?;
-        let release = parse_manifest(&body, plat_key)?;
+        let release = parse_manifest_for_repo(&body, plat_key, repo)?;
         return if is_newer_version(CURRENT_VERSION, &release.version) {
             Ok(CheckOutcome::Available(Box::new(release)))
         } else {
@@ -546,7 +629,7 @@ pub async fn check_for_updates() -> Result<CheckOutcome, String> {
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         // Fallback: kiểm tra release mới nhất qua GitHub API (khi bản phát hành chưa kèm latest.json).
         let api_resp = client
-            .get(LATEST_API_URL)
+            .get(latest_api_url(repo))
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
             .send()
             .await
@@ -566,7 +649,7 @@ pub async fn check_for_updates() -> Result<CheckOutcome, String> {
             return Ok(CheckOutcome::UpToDate);
         }
         let release_url = if gh.html_url.trim().is_empty() {
-            format!("{RELEASES_URL}/tag/v{version}")
+            format!("https://github.com/{repo}/releases/tag/v{version}")
         } else {
             gh.html_url
         };
@@ -597,6 +680,9 @@ pub async fn download_and_verify<F>(
 where
     F: Fn(u64, u64) + Send + Sync + 'static,
 {
+    let (Some(_repo), Some(pubkey)) = (github_repo(), embedded_pubkey()) else {
+        return Err(UPDATES_DISABLED_MSG.into());
+    };
     let Some(url) = release.asset_url.as_deref() else {
         return Err("Bản phát hành chưa có gói tải tự động cho hệ điều hành này".into());
     };
@@ -626,8 +712,8 @@ where
     fs::create_dir_all(&dir).map_err(|e| format!("Không tạo được thư mục tạm: {e}"))?;
 
     let ext = url_asset_extension(url);
-    let tmp_path = dir.join(format!("zalux-{}.part", release.version));
-    let final_path = dir.join(format!("zalux-{}{}", release.version, ext));
+    let tmp_path = dir.join(format!("cilo-{}.part", release.version));
+    let final_path = dir.join(format!("cilo-{}{}", release.version, ext));
     let _ = fs::remove_file(&tmp_path);
 
     let mut file =
@@ -676,15 +762,13 @@ where
         return Err(err);
     }
 
-    if let Some(pubkey) = EMBEDDED_PUBKEY_B64.filter(|s| !s.trim().is_empty()) {
-        let Some(sig) = release.signature.as_deref() else {
-            let _ = fs::remove_file(&tmp_path);
-            return Err("Bản phát hành thiếu chữ ký Ed25519 bắt buộc".into());
-        };
-        if let Err(err) = verify_ed25519_signature(&actual_hex, sig, pubkey) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
+    let Some(sig) = release.signature.as_deref() else {
+        let _ = fs::remove_file(&tmp_path);
+        return Err("Bản phát hành thiếu chữ ký Ed25519 bắt buộc".into());
+    };
+    if let Err(err) = verify_ed25519_signature(&actual_hex, sig, pubkey) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
     let _ = fs::remove_file(&final_path);
@@ -709,7 +793,7 @@ fn url_asset_extension(url: &str) -> &'static str {
     }
 }
 
-/// Áp dụng gói cập nhật đã xác thực và khởi động lại Zalux (atomic swap theo OS).
+/// Áp dụng gói cập nhật đã xác thực và khởi động lại Cilo (atomic swap theo OS).
 pub fn apply_and_relaunch(kind: &InstallKind, staged_path: &Path) -> Result<(), String> {
     if !staged_path.exists() {
         return Err("Không tìm thấy tệp cập nhật đã tải".into());
@@ -746,10 +830,10 @@ fn apply_binary_swap_and_relaunch(target: &Path, staged_path: &Path) -> Result<(
     let parent = target
         .parent()
         .ok_or_else(|| "Không xác định được thư mục cài đặt hiện tại".to_string())?;
-    let incoming = append_suffix(target, ".zalux-update.tmp");
+    let incoming = append_suffix(target, ".cilo-update.tmp");
     let _ = fs::remove_file(&incoming);
 
-    // Nếu trên Windows tải về dạng .zip thì giải nén zalux-r.exe ra `incoming`.
+    // Nếu trên Windows tải về dạng .zip thì giải nén cilo.exe ra `incoming`.
     #[cfg(target_os = "windows")]
     if staged_path
         .extension()
@@ -803,7 +887,7 @@ fn apply_binary_swap_and_relaunch(target: &Path, staged_path: &Path) -> Result<(
 /// bỏ qua `$args[0]`/`$args[1]` và tránh lỗi escape đường dẫn có dấu cách / tiếng Việt).
 #[allow(dead_code)]
 const WINDOWS_EXPAND_ARCHIVE_CMD: &str =
-    "Expand-Archive -LiteralPath $env:ZALUX_UPDATE_ZIP -DestinationPath $env:ZALUX_UPDATE_DEST -Force";
+    "Expand-Archive -LiteralPath $env:CILO_UPDATE_ZIP -DestinationPath $env:CILO_UPDATE_DEST -Force";
 
 #[cfg(target_os = "windows")]
 fn extract_windows_exe_from_zip(
@@ -821,8 +905,8 @@ fn extract_windows_exe_from_zip(
         cmd.creation_flags(0x0800_0000);
     }
     let status = cmd
-        .env("ZALUX_UPDATE_ZIP", zip_path)
-        .env("ZALUX_UPDATE_DEST", &extract_dir)
+        .env("CILO_UPDATE_ZIP", zip_path)
+        .env("CILO_UPDATE_DEST", &extract_dir)
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -835,7 +919,7 @@ fn extract_windows_exe_from_zip(
         return Err("Giải nén gói cập nhật Windows thất bại".into());
     }
 
-    let candidate = extract_dir.join("zalux-r.exe");
+    let candidate = extract_dir.join("cilo.exe");
     let found = if candidate.exists() {
         Some(candidate)
     } else {
@@ -846,7 +930,7 @@ fn extract_windows_exe_from_zip(
         })
     };
     let Some(exe) = found else {
-        return Err("Không tìm thấy zalux-r.exe trong gói cập nhật".into());
+        return Err("Không tìm thấy cilo.exe trong gói cập nhật".into());
     };
     fs::copy(&exe, out_exe).map_err(|e| format!("Không thể chép tệp thực thi mới: {e}"))?;
     let _ = fs::remove_dir_all(&extract_dir);
@@ -879,15 +963,15 @@ fn apply_macos_bundle_swap_and_relaunch(
                 .map(|e| e.path())
                 .find(|p| p.extension().and_then(|x| x.to_str()) == Some("app"))
         })
-        .ok_or_else(|| "Không tìm thấy Zalux.app trong gói cập nhật".to_string())?;
+        .ok_or_else(|| "Không tìm thấy Cilo.app trong gói cập nhật".to_string())?;
 
     let backup = append_suffix(bundle_path, ".old");
     let _ = fs::remove_dir_all(&backup);
     fs::rename(bundle_path, &backup)
-        .map_err(|e| format!("Không thể dự phòng Zalux.app cũ: {e}"))?;
+        .map_err(|e| format!("Không thể dự phòng Cilo.app cũ: {e}"))?;
     if let Err(err) = fs::rename(&new_bundle, bundle_path) {
         let _ = fs::rename(&backup, bundle_path);
-        return Err(format!("Không thể thay thế Zalux.app mới: {err}"));
+        return Err(format!("Không thể thay thế Cilo.app mới: {err}"));
     }
     let _ = fs::remove_dir_all(&backup);
     let _ = fs::remove_dir_all(&extract_dir);
@@ -897,7 +981,7 @@ fn apply_macos_bundle_swap_and_relaunch(
         .arg("-n")
         .arg(bundle_path)
         .spawn()
-        .map_err(|e| format!("Đã cập nhật xong nhưng không thể mở lại Zalux.app: {e}"))?;
+        .map_err(|e| format!("Đã cập nhật xong nhưng không thể mở lại Cilo.app: {e}"))?;
 
     Ok(())
 }
@@ -932,24 +1016,38 @@ mod tests {
 
     #[test]
     fn download_url_allowlist_blocks_http_and_untrusted_hosts() {
-        assert!(is_allowed_download_url(
-            "https://github.com/todo-laterx/zalux-r/releases/download/v2.0.0/zalux.AppImage"
+        const REPO: &str = "your-org/cilo";
+        assert!(is_allowed_download_url_for_repo(
+            "https://github.com/your-org/cilo/releases/download/v2.0.0/cilo.AppImage",
+            REPO,
         ));
-        assert!(is_allowed_download_url(
-            "https://objects.githubusercontent.com/github-production-release-asset/foo"
+        assert!(is_allowed_download_url_for_repo(
+            "https://objects.githubusercontent.com/github-production-release-asset/foo",
+            REPO,
         ));
-        assert!(!is_allowed_download_url(
-            "http://github.com/todo-laterx/zalux-r/releases/download/v2.0.0/zalux.AppImage"
+        assert!(!is_allowed_download_url_for_repo(
+            "http://github.com/your-org/cilo/releases/download/v2.0.0/cilo.AppImage",
+            REPO,
         ));
-        assert!(!is_allowed_download_url(
-            "https://github.com/evil-user/zalux-r/releases/download/v2.0.0/zalux.AppImage"
+        assert!(!is_allowed_download_url_for_repo(
+            "https://github.com/evil-user/cilo/releases/download/v2.0.0/cilo.AppImage",
+            REPO,
         ));
-        assert!(!is_allowed_download_url("https://example.com/zalux.AppImage"));
+        assert!(!is_allowed_download_url_for_repo(
+            "https://example.com/cilo.AppImage",
+            REPO,
+        ));
+        if github_repo().is_none() {
+            assert!(!updates_enabled());
+            assert!(!is_allowed_download_url(
+                "https://github.com/your-org/cilo/releases/download/v2.0.0/cilo.AppImage"
+            ));
+        }
     }
 
     #[test]
     fn sha256_and_ed25519_verification_roundtrip() {
-        let payload = b"zalux-release-binary-bytes";
+        let payload = b"cilo-release-binary-bytes";
         let digest = sha256_hex(payload);
         assert!(verify_sha256_hex(&digest, &digest).is_ok());
         assert!(verify_sha256_hex(&digest, &"0".repeat(64)).is_err());
@@ -967,47 +1065,48 @@ mod tests {
 
     #[test]
     fn manifest_parses_platform_and_rejects_bad_url() {
+        const REPO: &str = "your-org/cilo";
         let ok_json = r###"{
             "version": "v2.1.0",
             "notes": "## Highlights\n- Faster sync\n- Better call audio",
             "pub_date": "2026-12-09T12:00:00Z",
             "platforms": {
                 "linux-x86_64-appimage": {
-                    "url": "https://github.com/todo-laterx/zalux-r/releases/download/v2.1.0/Zalux-2.1.0-x86_64.AppImage",
+                    "url": "https://github.com/your-org/cilo/releases/download/v2.1.0/Cilo-2.1.0-x86_64.AppImage",
                     "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                     "sig": "AAAA",
                     "size": 25000000
                 }
             }
         }"###;
-        let rel = parse_manifest(ok_json, "linux-x86_64-appimage").unwrap();
+        let rel = parse_manifest_for_repo(ok_json, "linux-x86_64-appimage", REPO).unwrap();
         assert_eq!(rel.version, "2.1.0");
         assert!(rel.asset_url.is_some());
         assert_eq!(rel.size_bytes, Some(25_000_000));
         assert!(rel.notes.contains("Faster sync"));
 
-        let missing_plat = parse_manifest(ok_json, "windows-x86_64-zip").unwrap();
+        let missing_plat = parse_manifest_for_repo(ok_json, "windows-x86_64-zip", REPO).unwrap();
         assert!(missing_plat.asset_url.is_none());
         assert_eq!(
             missing_plat.release_url,
-            "https://github.com/todo-laterx/zalux-r/releases/tag/v2.1.0"
+            "https://github.com/your-org/cilo/releases/tag/v2.1.0"
         );
 
         let bad_json = r#"{
             "version": "2.1.0",
             "platforms": {
                 "linux-x86_64-appimage": {
-                    "url": "https://evil.example/zalux.AppImage"
+                    "url": "https://evil.example/cilo.AppImage"
                 }
             }
         }"#;
-        assert!(parse_manifest(bad_json, "linux-x86_64-appimage").is_err());
+        assert!(parse_manifest_for_repo(bad_json, "linux-x86_64-appimage", REPO).is_err());
     }
 
     #[test]
     fn windows_expand_command_uses_env_vars_not_broken_powershell_args() {
-        assert!(WINDOWS_EXPAND_ARCHIVE_CMD.contains("$env:ZALUX_UPDATE_ZIP"));
-        assert!(WINDOWS_EXPAND_ARCHIVE_CMD.contains("$env:ZALUX_UPDATE_DEST"));
+        assert!(WINDOWS_EXPAND_ARCHIVE_CMD.contains("$env:CILO_UPDATE_ZIP"));
+        assert!(WINDOWS_EXPAND_ARCHIVE_CMD.contains("$env:CILO_UPDATE_DEST"));
         assert!(!WINDOWS_EXPAND_ARCHIVE_CMD.contains("$args"));
     }
 }

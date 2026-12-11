@@ -1,4 +1,4 @@
-//! `AppStore` — thực thể trạng thái trung tâm của Zalux trên GPUI.
+//! `AppStore` — thực thể trạng thái trung tâm của Cilo trên GPUI.
 //!
 //! Lưu trữ tập trung toàn bộ trạng thái phiên, hội thoại, tin nhắn và điều hướng UI,
 //! cộng với các hàm thuần thao tác dữ liệu (dedupe, trim, tìm kiếm, dựng

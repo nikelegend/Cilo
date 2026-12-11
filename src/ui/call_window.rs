@@ -821,7 +821,7 @@ pub fn sync_incoming_window(
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Transparent,
         window_decorations: Some(WindowDecorations::Client),
-        app_id: Some("zalux-r-incoming-call".to_string()),
+        app_id: Some("cilo-incoming-call".to_string()),
         ..Default::default()
     };
 

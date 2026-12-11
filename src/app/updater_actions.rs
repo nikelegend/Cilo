@@ -15,6 +15,10 @@ pub fn start_background_update_check(store: Entity<AppStore>, cx: &mut App) {
         updater::cleanup_stale_update_files();
     });
 
+    if !updater::updates_enabled() {
+        return;
+    }
+
     cx.spawn(async move |cx: &mut AsyncApp| {
         cx.background_executor()
             .timer(Duration::from_secs(12))
@@ -47,6 +51,9 @@ pub fn start_background_update_check(store: Entity<AppStore>, cx: &mut App) {
 
 /// Kiểm tra bản cập nhật mới từ GitHub Releases (`manual = true` khi người dùng bấm nút).
 pub fn check_for_updates_now(store: Entity<AppStore>, manual: bool, cx: &mut App) {
+    if !updater::updates_enabled() {
+        return;
+    }
     if store.read(cx).update_state.is_busy() {
         return;
     }
@@ -102,6 +109,9 @@ pub fn check_for_updates_now(store: Entity<AppStore>, manual: bool, cx: &mut App
 
 /// Tải gói cập nhật mới và xác thực SHA-256 + Ed25519 (hoặc mở trang Release nếu cài hệ thống).
 pub fn start_download_update(store: Entity<AppStore>, cx: &mut App) {
+    if !updater::updates_enabled() {
+        return;
+    }
     let (release, install_kind) = {
         let s = store.read(cx);
         let rel = match &s.update_state.phase {
@@ -172,7 +182,7 @@ pub fn start_download_update(store: Entity<AppStore>, cx: &mut App) {
                             staged_path,
                         };
                         let msg = if lang.is_en() {
-                            format!("Zalux v{ver} is ready — restart to apply")
+                            format!("Cilo v{ver} is ready — restart to apply")
                         } else {
                             format!("Đã tải xong v{ver} — bấm Khởi động lại để cập nhật")
                         };
@@ -198,7 +208,7 @@ pub fn start_download_update(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
-/// Áp dụng gói đã tải (atomic swap) và khởi động lại Zalux.
+/// Áp dụng gói đã tải (atomic swap) và khởi động lại Cilo.
 pub fn apply_staged_update_and_restart(store: Entity<AppStore>, cx: &mut App) {
     let (release, staged_path, install_kind) = {
         let s = store.read(cx);

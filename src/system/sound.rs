@@ -1,6 +1,6 @@
-//! Quản lý âm báo tin nhắn và nhạc chuông cuộc gọi cho Zalux:
+//! Quản lý âm báo tin nhắn và nhạc chuông cuộc gọi cho Cilo:
 //!
-//! - Thư mục âm thanh người dùng: `$XDG_DATA_HOME/zalux/sounds` (hoặc thư mục dữ liệu OS tương ứng);
+//! - Thư mục âm thanh người dùng: `$XDG_DATA_HOME/cilo/sounds` (hoặc thư mục dữ liệu OS tương ứng);
 //! - Cấu hình lựa chọn chuông được lưu đồng bộ vào `shell-settings.json` và `za-setup.json`;
 //! - **Không nhúng asset độc quyền Zalo**: không có file nào trong repo,
 //!   function [`placeholder_wav`] sinh một tiếng "ding" tổng hợp (PCM sine)
@@ -21,10 +21,10 @@ use super::window_state::{self, sanitize_file_name, ShellSettings};
 
 pub const PLACEHOLDER_FILE: &str = "noti-default.wav";
 
-/// Thư mục âm thanh theo chuẩn dữ liệu XDG của ứng dụng (`zalux`, cho phép
+/// Thư mục âm thanh theo chuẩn dữ liệu XDG của ứng dụng (`cilo`, cho phép
 /// lại được; cho phép override bằng env cho test).
 pub fn sounds_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("ZALUX_SOUNDS_DIR") {
+    if let Ok(dir) = std::env::var("CILO_SOUNDS_DIR") {
         if !dir.trim().is_empty() {
             return PathBuf::from(dir);
         }
@@ -36,7 +36,7 @@ pub fn sounds_dir() -> PathBuf {
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
         {
-            return p.join("zalux").join("sounds");
+            return p.join("cilo").join("sounds");
         }
     }
     #[cfg(target_os = "macos")]
@@ -44,14 +44,14 @@ pub fn sounds_dir() -> PathBuf {
         return dirs_home()
             .join("Library")
             .join("Application Support")
-            .join("zalux")
+            .join("cilo")
             .join("sounds");
     }
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| dirs_home().join(".local").join("share"));
-    base.join("zalux").join("sounds")
+    base.join("cilo").join("sounds")
 }
 
 /// Thư mục cấu hình người dùng của ứng dụng (hỗ trợ ghi đè qua biến môi trường khi test).
@@ -70,7 +70,7 @@ pub fn call_engine_config_dir() -> PathBuf {
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| dirs_home().join(".config"));
-    for name in ["ZaloData", "Zalo", "Zalux"] {
+    for name in ["ZaloData", "Zalo", "Cilo"] {
         let cand = base.join(name);
         if cand.is_dir() {
             return cand;
@@ -119,7 +119,7 @@ pub struct SoundItem {
     pub name: String,
 }
 
-/// Tên hiển thị tiếng Việt tinh gọn cho bộ âm thanh Mixkit đi kèm Zalux Studio.
+/// Tên hiển thị tiếng Việt tinh gọn cho bộ âm thanh Mixkit đi kèm Cilo Studio.
 pub fn pretty_sound_name(file: &str, prefix: &str) -> String {
     match file {
         "ringtone-classic.mp3" => "Điện thoại văn phòng".into(),
@@ -427,7 +427,7 @@ mod win_audio {
     /// Phát tệp MP3/WAV bằng Windows Multimedia MCI (`winmm.dll`) — 0 cửa sổ CMD, 0 công cụ ngoài.
     /// Chạy mở + phát + theo dõi + đóng trên cùng một luồng để bảo đảm an toàn MCI thread-affinity.
     pub fn play_blocking_until(file: &Path, should_continue: impl Fn() -> bool) -> bool {
-        let alias = format!("zalux_snd_{}", MCI_SEQ.fetch_add(1, Ordering::Relaxed));
+        let alias = format!("cilo_snd_{}", MCI_SEQ.fetch_add(1, Ordering::Relaxed));
         let path = sanitize_mci_path(file);
         let open_cmd = format!("open \"{path}\" type mpegvideo alias {alias}");
         if mci_send(&open_cmd).0 != 0 {
@@ -459,7 +459,7 @@ mod win_audio {
 
     pub fn play_oneshot_async(file: std::path::PathBuf) {
         let _ = std::thread::Builder::new()
-            .name("zalux-win-sound".into())
+            .name("cilo-win-sound".into())
             .spawn(move || {
                 let start = std::time::Instant::now();
                 let _ = play_blocking_until(&file, || start.elapsed() < Duration::from_secs(12));
@@ -468,7 +468,7 @@ mod win_audio {
 
     pub fn play_preview_async(file: std::path::PathBuf, gen: u64, gen_cell: &'static AtomicU64) {
         let _ = std::thread::Builder::new()
-            .name("zalux-win-preview".into())
+            .name("cilo-win-preview".into())
             .spawn(move || {
                 let _ = play_blocking_until(&file, || gen_cell.load(Ordering::SeqCst) == gen);
             });
@@ -523,7 +523,7 @@ pub fn stop_preview() {
     }
 }
 
-/// Nghe thử âm thanh trong Zalux Studio (tự ngắt bản đang phát trước đó).
+/// Nghe thử âm thanh trong Cilo Studio (tự ngắt bản đang phát trước đó).
 pub fn play_preview(file: &Path) {
     stop_preview();
     #[cfg(target_os = "windows")]
@@ -637,7 +637,7 @@ pub fn stop_ringtone_loop() {
     }
 }
 
-/// Bộ âm thanh Mixkit (giấy phép Mixkit Free License) đi kèm Zalux Studio.
+/// Bộ âm thanh Mixkit (giấy phép Mixkit Free License) đi kèm Cilo Studio.
 const BUNDLED_SOUNDS: &[(&str, &[u8])] = &[
     ("noti-bells.mp3", include_bytes!("../../assets/sounds/noti-bells.mp3")),
     ("noti-bubble.mp3", include_bytes!("../../assets/sounds/noti-bubble.mp3")),
@@ -747,7 +747,7 @@ pub fn prepare(dir: &Path) {
 }
 
 pub const PLACEHOLDER_README: &str = "\
-Zalux sounds
+Cilo sounds
 ============
 Thả các file âm thanh vào thư mục này (tên không dấu cách đặc biệt, chỉ
 a-z 0-9 . _ - space, tối đa 128 ký tự):
@@ -768,7 +768,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
-            "zalux-shell-snd-{tag}-{}-{}",
+            "cilo-shell-snd-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

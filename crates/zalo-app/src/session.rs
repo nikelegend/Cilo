@@ -1,6 +1,6 @@
 //! Quản lý phiên đăng nhập, xác thực mã QR và lưu trữ khoá phiên qua OS Keyring.
 //!
-//! - Secret Service: service `me.zalo.lite.unofficial`, user `session`.
+//! - Secret Service: service `io.cilo.Cilo`, user `session`.
 //! - Fallback plaintext `session.json` chỉ khi keyring không dùng được (có cảnh báo).
 //! - Không log `secret_key`/cookie.
 
@@ -17,7 +17,7 @@ use zalo_core::qr::{self, HttpClient};
 use crate::core::AppCore;
 
 #[cfg(not(test))]
-const KEYRING_SERVICE: &str = "me.zalo.lite.unofficial";
+const KEYRING_SERVICE: &str = "io.cilo.Cilo";
 #[cfg(not(test))]
 const KEYRING_USER: &str = "session";
 const SESSION_FILE: &str = "session.json";
@@ -668,7 +668,7 @@ impl AppCore {
                 "ws.log",
                 "call.log",
                 "ui.log",
-                "zalux-packs.json",
+                "cilo-packs.json",
             ] {
                 let _ = std::fs::remove_file(acct_dir.join(name));
                 let _ = std::fs::remove_file(self.data_dir.join(name));

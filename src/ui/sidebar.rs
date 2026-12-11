@@ -5102,7 +5102,7 @@ fn render_threads_empty_state(
         )
     };
 
-    let logo_el: AnyElement = if let Some(logo) = media_cache::zalux_logo() {
+    let logo_el: AnyElement = if let Some(logo) = media_cache::cilo_logo() {
         img(ImageSource::Render(logo))
             .size(px(44.0))
             .rounded(px(11.0))
