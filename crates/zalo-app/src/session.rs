@@ -241,9 +241,21 @@ impl AppCore {
             match qr::poll_scan(&client, &scan_url).await {
                 Ok(qr::QrStatus::NewQr {
                     qr_image_b64,
+                    qr_text,
                     scan_url: s2,
                     confirm_url: c2,
                 }) => {
+                    let next_img = if !qr_image_b64.is_empty() {
+                        qr_image_b64
+                    } else if let Some(ref txt) = qr_text {
+                        render_qr_png_base64(txt).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    if next_img.is_empty() {
+                        self.emit_status(json!({"state": "expired"}));
+                        return;
+                    }
                     scan_url = s2;
                     if !c2.is_empty() {
                         confirm_url = c2;
@@ -252,9 +264,11 @@ impl AppCore {
                         Instant::now() + Duration::from_secs(timeout_secs.clamp(60, 150) as u64);
                     self.emit_status(json!({
                         "state": "waiting",
-                        "qr_image": qr_image_b64,
+                        "qr_image": next_img,
                         "refreshed": true,
                     }));
+                    // Poll ngay URL mới (không ngủ 3s) để bắt kịp lần quét thứ 2 trên điện thoại.
+                    continue;
                 }
                 Ok(qr::QrStatus::Confirmed(data)) => {
                     early_confirm = Some(data);
@@ -706,6 +720,38 @@ impl AppCore {
         self.set_last_status(value.clone());
         self.emit("qr-status", value);
     }
+}
+
+fn render_qr_png_base64(text: &str) -> Option<String> {
+    use base64::Engine as _;
+    use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+    use qrcode::{Color, EcLevel, QrCode};
+
+    let code = QrCode::with_error_correction_level(text.as_bytes(), EcLevel::M).ok()?;
+    let modules = code.width();
+    let colors = code.to_colors();
+    let quiet: usize = 4;
+    let scale: usize = 8;
+    let dim = ((modules + quiet * 2) * scale) as u32;
+    let mut img = RgbaImage::from_pixel(dim, dim, Rgba([255, 255, 255, 255]));
+    for y in 0..modules {
+        for x in 0..modules {
+            if colors[y * modules + x] == Color::Dark {
+                let px0 = ((x + quiet) * scale) as u32;
+                let py0 = ((y + quiet) * scale) as u32;
+                for dy in 0..(scale as u32) {
+                    for dx in 0..(scale as u32) {
+                        img.put_pixel(px0 + dx, py0 + dy, Rgba([0, 0, 0, 255]));
+                    }
+                }
+            }
+        }
+    }
+    let mut buf = Vec::new();
+    DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut buf), ImageFormat::Png)
+        .ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(&buf))
 }
 
 #[cfg(test)]

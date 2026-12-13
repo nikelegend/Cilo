@@ -251,9 +251,11 @@ pub enum QrStatus {
     Scanned { avatar: String, name: String },
     Confirmed(serde_json::Value),
     Expired,
-    /// Server xoay mã mới (kèm QR + URL poll mới): UI phải hiển thị lại.
+    /// Server xoay mã mới (kèm `base64_qr` hoặc chuỗi `ntk`/`token_id` + URL poll mới):
+    /// UI phải hiển thị lại ngay mã QR mới này (vd. `error_code: -20` "Vui lòng thử lại QR mới.").
     NewQr {
         qr_image_b64: String,
+        qr_text: Option<String>,
         scan_url: String,
         confirm_url: String,
     },
@@ -267,6 +269,11 @@ pub enum QrStatus {
 /// - Ngược lại, khi mới có `avatar`/`display_name` hoặc chưa có `zpw_sek`, trả `QrStatus::Scanned`
 ///   để vòng poll tiếp tục gọi `chk_wait_cfirm` (`poll_confirm`).
 fn classify_scan_response(resp: &serde_json::Value, has_session_cookie: bool) -> QrStatus {
+    // Ưu tiên kiểm tra yêu cầu xoay QR mới (`error_code: -20`, trả `ntk` + `chk_wait_scan` mới)
+    // TRƯỚC khi xét `uid` vì payload `-20` của Zalo cũng kèm trường `uid` của người vừa quét!
+    if let Some(nq) = extract_fresh_qr(resp) {
+        return nq;
+    }
     let data = &resp["data"];
     let avatar = data
         .get("avatar")
@@ -286,9 +293,6 @@ fn classify_scan_response(resp: &serde_json::Value, has_session_cookie: bool) ->
     if has_profile_preview || has_uid {
         return QrStatus::Scanned { avatar, name };
     }
-    if let Some(nq) = extract_fresh_qr(resp) {
-        return nq;
-    }
     expired_or(resp)
 }
 
@@ -297,6 +301,9 @@ fn classify_scan_response(resp: &serde_json::Value, has_session_cookie: bool) ->
 /// - Nếu `uid` xuất hiện nhưng chưa có `zpw_sek`, giữ `QrStatus::Waiting` để tiếp tục poll thay vì gọi
 ///   `complete_login` sớm gây lỗi 102.
 fn classify_confirm_response(resp: &serde_json::Value, has_session_cookie: bool) -> QrStatus {
+    if let Some(nq) = extract_fresh_qr(resp) {
+        return nq;
+    }
     let data = &resp["data"];
     let has_uid = json_uid_string(data.get("uid")).is_some();
     let ok_ec = resp.get("error_code").and_then(|c| c.as_i64()) == Some(0);
@@ -305,9 +312,6 @@ fn classify_confirm_response(resp: &serde_json::Value, has_session_cookie: bool)
     }
     if has_uid && !has_session_cookie {
         return QrStatus::Waiting;
-    }
-    if let Some(nq) = extract_fresh_qr(resp) {
-        return nq;
     }
     expired_or(resp)
 }
@@ -332,18 +336,34 @@ pub async fn poll_confirm(client: &reqwest::Client, confirm_url: &str) -> Result
     ))
 }
 
-/// Server đôi khi trả QR mới ngay trong poll ("Vui lòng thử lại QR mới").
+/// Server đôi khi trả QR mới ngay trong poll ("Vui lòng thử lại QR mới.", `error_code: -20`):
+/// có thể gửi sẵn `base64_qr` HOẶC chỉ gửi chuỗi token `ntk`/`token_id` để client tự vẽ ảnh QR.
 fn extract_fresh_qr(resp: &serde_json::Value) -> Option<QrStatus> {
     let data = resp.get("data")?;
-    let img = data.get("base64_qr").and_then(|s| s.as_str()).unwrap_or("");
     let scan = data.get("chk_wait_scan").and_then(|s| s.as_str()).unwrap_or("");
-    if img.is_empty() || scan.is_empty() {
+    if scan.is_empty() {
+        return None;
+    }
+    let img = data.get("base64_qr").and_then(|s| s.as_str()).unwrap_or("");
+    let qr_text = data
+        .get("ntk")
+        .or_else(|| data.get("token_id"))
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if img.is_empty() && qr_text.is_none() {
         return None;
     }
     Some(QrStatus::NewQr {
         qr_image_b64: img.to_string(),
+        qr_text,
         scan_url: scan.to_string(),
-        confirm_url: data.get("chk_wait_cfirm").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+        confirm_url: data
+            .get("chk_wait_cfirm")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
     })
 }
 
@@ -893,5 +913,33 @@ mod tests {
         assert_eq!(sanitize_hostname("Máy Tính Của Tuấn"), "MyTnhCaTun");
         assert_eq!(sanitize_hostname("   "), "Cilo");
         assert_eq!(sanitize_hostname("work-pc_01.local"), "work-pc_01.local");
+    }
+
+    #[test]
+    fn error_minus_20_with_ntk_and_uid_yields_new_qr_not_scanned() {
+        let rotated = json!({
+            "error_code": -20,
+            "error_message": "Vui lòng thử lại QR mới.",
+            "data": {
+                "uid": "1579319818376661170",
+                "ntk": "zaloqr:v2_NEW_TOKEN",
+                "chk_wait_scan": "https://qr.id.zalo.me/polling/qr/waiting?src=pc&code=new",
+                "chk_wait_cfirm": "https://qr.id.zalo.me/polling/qr/pc-status?src=pc&code=new"
+            }
+        });
+        match classify_scan_response(&rotated, false) {
+            QrStatus::NewQr {
+                qr_image_b64,
+                qr_text,
+                scan_url,
+                confirm_url,
+            } => {
+                assert!(qr_image_b64.is_empty());
+                assert_eq!(qr_text.as_deref(), Some("zaloqr:v2_NEW_TOKEN"));
+                assert!(scan_url.contains("code=new"));
+                assert!(confirm_url.contains("code=new"));
+            }
+            other => panic!("expected NewQr for error_code -20, got {other:?}"),
+        }
     }
 }
