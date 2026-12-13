@@ -354,6 +354,11 @@ fn expired_or(resp: &serde_json::Value) -> QrStatus {
         .and_then(|m| m.as_str())
         .unwrap_or("")
         .to_lowercase();
+    // `18012` ("Invalid status") xảy ra trên `chk_wait_cfirm` (`pc-status`) ngay sau khi điện thoại
+    // vừa quét mã và server chưa kịp chuyển trạng thái sang chờ xác nhận → tiếp tục chờ, KHÔNG hết hạn QR.
+    if err_code == 18012 || msg.trim() == "invalid status" {
+        return QrStatus::Waiting;
+    }
     if msg.contains("expir")
         || msg.contains("timeout")
         || msg.contains("hết hạn")
@@ -825,6 +830,10 @@ mod tests {
         ));
         assert!(matches!(
             expired_or(&json!({"error_code": 8, "error_message": "waiting"})),
+            QrStatus::Waiting
+        ));
+        assert!(matches!(
+            expired_or(&json!({"error_code": 18012, "error_message": "Invalid status", "data": null})),
             QrStatus::Waiting
         ));
     }

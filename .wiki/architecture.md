@@ -31,7 +31,7 @@
 ## QR Login Flow & CI Targets
 - **QR Login (`crates/zalo-core/src/qr.rs`, `crates/zalo-core/src/webqr.rs`, `crates/zalo-app/src/session.rs`):**
   - Synced with upstream `zalux-r` v1.1.2 QR fixes (`1b3026c`, `facd1fb`, `e7d2524`, `ddd7561`, `7a22342`).
-  - Clears stale cookies before `request_qr`, sanitizes hostname, strips `Max-Age<=0`/`Expires=1970` cookies in `absorb_cookies`, omits empty `cookie:` header on `poll_scan`, handles iOS `classify_scan_response` + `classify_confirm_response`, and logs QR state transitions to `app.log`.
+  - Clears stale cookies before `request_qr`, sanitizes hostname, strips `Max-Age<=0`/`Expires=1970` cookies in `absorb_cookies`, omits empty `cookie:` header on `poll_scan`, treats `error_code: 18012` (`"Invalid status"` on `pc-status` right after scan) as `Waiting` instead of `Expired`, handles iOS `classify_scan_response` + `classify_confirm_response`, and logs QR state transitions to `app.log`.
 - **Release CI (`.github/workflows/release.yml`):**
   - Builds 2 targets by default on `v*` tag push: `windows` (x64) and `macos-arm64` (Apple Silicon).
   - Linux jobs (`linux-deb-appimage`, `linux-rpm`) are temporarily opt-in via manual `workflow_dispatch` only; macOS Intel (`x64`) is removed.

@@ -286,6 +286,9 @@ impl AppCore {
         let confirm_data = if let Some(data) = early_confirm {
             data
         } else {
+            // Chờ ngắn 500ms để `qr.id.zalo.me` kịp chuyển trạng thái từ `waiting` sang `pc-status`
+            // tránh nhận `error_code: 18012 ("Invalid status")` ngay lập tức sau khi quét.
+            tokio::time::sleep(Duration::from_millis(500)).await;
             let confirm_deadline = Instant::now() + Duration::from_secs(90);
             loop {
                 if generation != self.current_qr_generation() {
