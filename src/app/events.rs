@@ -497,6 +497,22 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
 
 fn handle_qr_status(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     let state = payload.get("state").and_then(|x| x.as_str()).unwrap_or("");
+    let refreshed_log = payload
+        .get("refreshed")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let msg_log = payload
+        .get("message")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    if state != "waiting" || refreshed_log || !msg_log.is_empty() {
+        tracing::info!(
+            "[qr] state={} refreshed={} msg={}",
+            state,
+            refreshed_log,
+            msg_log
+        );
+    }
     let should_retry_qr = store.update(cx, |s, cx| {
         if let Some(img) = payload.get("qr_image").and_then(|x| x.as_str()) {
             if !img.is_empty() {

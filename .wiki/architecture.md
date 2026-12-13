@@ -30,9 +30,8 @@
 
 ## QR Login Flow & CI Targets
 - **QR Login (`crates/zalo-core/src/qr.rs`, `crates/zalo-core/src/webqr.rs`, `crates/zalo-app/src/session.rs`):**
-  - Synced with upstream `zalux-r` v1.1.1 QR fixes (`1b3026c`, `facd1fb`, `e7d2524`).
-  - Uses `qr::qr_http_client()` (`.cookie_store(false)`) to isolate QR cookies in `webqr::jar()` and prevent duplicate `Cookie:` headers across `wpa.chat.zalo.me` ↔ `qr.id.zalo.me`.
-  - Handles iOS `chk_wait_scan` payloads (`classify_scan_response`), numeric `uid` (`json_uid_string`), Vietnamese expiry/rejection messages, and retries `getLoginInfo` on `error_code: 102`.
+  - Synced with upstream `zalux-r` v1.1.2 QR fixes (`1b3026c`, `facd1fb`, `e7d2524`, `ddd7561`, `7a22342`).
+  - Clears stale cookies before `request_qr`, sanitizes hostname, strips `Max-Age<=0`/`Expires=1970` cookies in `absorb_cookies`, omits empty `cookie:` header on `poll_scan`, handles iOS `classify_scan_response` + `classify_confirm_response`, and logs QR state transitions to `app.log`.
 - **Release CI (`.github/workflows/release.yml`):**
   - Builds 2 targets by default on `v*` tag push: `windows` (x64) and `macos-arm64` (Apple Silicon).
   - Linux jobs (`linux-deb-appimage`, `linux-rpm`) are temporarily opt-in via manual `workflow_dispatch` only; macOS Intel (`x64`) is removed.
