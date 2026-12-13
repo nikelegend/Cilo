@@ -351,7 +351,13 @@ fn extract_fresh_qr(resp: &serde_json::Value) -> Option<QrStatus> {
         .and_then(|s| s.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(|tok| {
+            if tok.starts_with("http://") || tok.starts_with("https://") {
+                tok.to_string()
+            } else {
+                format!("http://zaloapp.com/qr/l?tk={tok}")
+            }
+        });
     if img.is_empty() && qr_text.is_none() {
         return None;
     }
@@ -935,7 +941,10 @@ mod tests {
                 confirm_url,
             } => {
                 assert!(qr_image_b64.is_empty());
-                assert_eq!(qr_text.as_deref(), Some("zaloqr:v2_NEW_TOKEN"));
+                assert_eq!(
+                    qr_text.as_deref(),
+                    Some("http://zaloapp.com/qr/l?tk=zaloqr:v2_NEW_TOKEN")
+                );
                 assert!(scan_url.contains("code=new"));
                 assert!(confirm_url.contains("code=new"));
             }
