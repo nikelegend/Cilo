@@ -32,7 +32,15 @@
   - Update buttons, auto-check toggle, and GitHub footer links are hidden in Settings (`src/ui/settings.rs`).
 - When both are set (e.g. in `.github/workflows/release.yml` on your own repo), both SHA-256 and Ed25519 signature verification are strictly mandatory.
 
-## QR Login Flow & CI Targets
+## Windows Notifications & Taskbar Integration
+- **Toast Popup Notifications (`src/system/notification.rs`):**
+  - Registers AppUserModelID `io.cilo.Cilo` in `HKCU\Software\Classes\AppUserModelId\io.cilo.Cilo` (`DisplayName = "Cilo"`, `IconUri = <exe_dir>/cilo.png`) and calls `SetCurrentProcessExplicitAppUserModelID("io.cilo.Cilo")` on startup via `SystemManager::install()` before creating the main window.
+  - Sends native Windows 10/11 Toast popups via `notify_rust` using `.app_id("io.cilo.Cilo")` with automatic fallback if WinRT returns an error.
+- **Taskbar Unread Badge & Flash (`src/system/dock_badge.rs`):**
+  - `win_taskbar::publisher_loop()` locates the main visible window via `EnumWindows` and updates `WM_SETICON` (`ICON_BIG` 64×64 + `ICON_SMALL` 32×32) with pixel-baked red unread count badges whenever `tray::unread_total()` changes, destroying previous `HICON` handles cleanly.
+  - `dock_badge::flash_taskbar()` invokes `FlashWindowEx` (`FLASHW_TRAY | FLASHW_TIMERNOFG`, 3 flashes) on incoming messages/calls when the window is unfocused.
+
+## Release CI & QR Login Flow
 - **QR Login (`crates/zalo-core/src/qr.rs`, `crates/zalo-core/src/webqr.rs`, `crates/zalo-app/src/session.rs`):**
   - Synced with upstream `zalux-r` v1.1.2 QR fixes (`1b3026c`, `facd1fb`, `e7d2524`, `ddd7561`, `7a22342`).
   - Handles Zalo's 2-step QR rotation (`error_code: -20`, `"Vui lòng thử lại QR mới."` returning `ntk` token without `base64_qr` alongside `uid`): classifies as `QrStatus::NewQr` first, wraps `ntk` into `http://zaloapp.com/qr/l?tk=<ntk>`, renders PNG locally via `qrcode` + `image`, updates UI immediately, and polls the rotated `chk_wait_scan` without delay.

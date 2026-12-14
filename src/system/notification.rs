@@ -361,6 +361,14 @@ fn should_play_incoming_sound(cfg: &ShellSettings, msg: &IncomingMessage, now: i
     true
 }
 
+/// Khởi tạo thông báo theo nền tảng lúc mở app (đăng ký AUMID sớm trên Windows trước khi tạo cửa sổ).
+pub(super) fn init_platform() {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = ensure_windows_aumid();
+    }
+}
+
 pub(super) fn set_event_tx(tx: EventTx) {
     if let Ok(mut s) = SINK.get_or_init(|| Mutex::new(None)).lock() {
         *s = Some(tx);
@@ -388,6 +396,9 @@ pub fn notify_incoming(msg: IncomingMessage) {
     let now = now_ms();
     if should_play_incoming_sound(&cfg, &msg, now) {
         super::sound::play_notification_sound();
+    }
+    if cfg.notifications && !msg.mine && !msg.muted && !focused {
+        super::dock_badge::flash_taskbar();
     }
     let req = {
         let Ok(mut st) = state().lock() else {
@@ -436,7 +447,122 @@ fn show(req: &NotificationRequest) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+const WINDOWS_AUMID: &str = "io.cilo.Cilo";
+
+/// Đăng ký AppUserModelID (`io.cilo.Cilo`) vào `HKCU\Software\Classes\AppUserModelId\io.cilo.Cilo`
+/// và gắn cho tiến trình hiện tại để Windows 10/11 cho phép hiển thị Toast popup ở góc màn hình
+/// mà không cần quyền Administrator.
+#[cfg(target_os = "windows")]
+fn ensure_windows_aumid() -> bool {
+    static REGISTERED: OnceLock<bool> = OnceLock::new();
+    *REGISTERED.get_or_init(|| {
+        use std::ptr;
+        use windows_sys::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+            RegCreateKeyExW, RegSetValueExW,
+        };
+        use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+
+        fn wide_nul(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        let aumid_w = wide_nul(WINDOWS_AUMID);
+        unsafe {
+            let _ = SetCurrentProcessExplicitAppUserModelID(aumid_w.as_ptr());
+        }
+
+        let subkey = wide_nul(&format!("Software\\Classes\\AppUserModelId\\{WINDOWS_AUMID}"));
+        let mut hkey: HKEY = ptr::null_mut();
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                ptr::null_mut(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                ptr::null(),
+                &mut hkey,
+                ptr::null_mut(),
+            )
+        };
+        if status != 0 || hkey.is_null() {
+            tracing::warn!("[shell] không đăng ký được AUMID Windows (err={status})");
+            return false;
+        }
+
+        unsafe {
+            let name_k = wide_nul("DisplayName");
+            let name_v = wide_nul("Cilo");
+            let _ = RegSetValueExW(
+                hkey,
+                name_k.as_ptr(),
+                0,
+                REG_SZ,
+                name_v.as_ptr() as *const u8,
+                (name_v.len() * 2) as u32,
+            );
+
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let icon_path = dir.join("cilo.png");
+                    if icon_path.exists() {
+                        let icon_k = wide_nul("IconUri");
+                        let icon_v = wide_nul(&icon_path.to_string_lossy());
+                        let _ = RegSetValueExW(
+                            hkey,
+                            icon_k.as_ptr(),
+                            0,
+                            REG_SZ,
+                            icon_v.as_ptr() as *const u8,
+                            (icon_v.len() * 2) as u32,
+                        );
+                    }
+                }
+            }
+            RegCloseKey(hkey);
+        }
+        true
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn show_windows_toast(title: &str, body: &str) {
+    let registered = ensure_windows_aumid();
+    let res = if registered {
+        notify_rust::Notification::new()
+            .app_id(WINDOWS_AUMID)
+            .summary(title)
+            .body(body)
+            .show()
+    } else {
+        notify_rust::Notification::new()
+            .summary(title)
+            .body(body)
+            .show()
+    };
+    if let Err(e) = res {
+        tracing::warn!("[shell] Windows toast ({WINDOWS_AUMID}) lỗi: {e:?} — thử fallback");
+        if registered {
+            if let Err(e2) = notify_rust::Notification::new()
+                .summary(title)
+                .body(body)
+                .show()
+            {
+                tracing::warn!("[shell] Windows toast fallback lỗi: {e2:?}");
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn show(req: &NotificationRequest) {
+    show_windows_toast(&req.title, &req.body);
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn show(req: &NotificationRequest) {
     let _ = notify_rust::Notification::new()
         .appname("Cilo")
@@ -545,11 +671,19 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
                 "Mở cửa sổ cuộc gọi nổi để nghe máy hoặc từ chối.",
                 "Open the floating call window to answer or decline.",
             );
-            let _ = notify_rust::Notification::new()
-                .appname("Cilo")
-                .summary(&title)
-                .body(body)
-                .show();
+            #[cfg(target_os = "windows")]
+            {
+                super::dock_badge::flash_taskbar();
+                show_windows_toast(&title, body);
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = notify_rust::Notification::new()
+                    .appname("Cilo")
+                    .summary(&title)
+                    .body(body)
+                    .show();
+            }
         });
     }
 }

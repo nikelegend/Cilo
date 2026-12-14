@@ -38,6 +38,7 @@
 //! Không cài method `Query` (protocol gốc khuyến nghị nhưng Dash-to-Dock lẫn
 //! hầu hết trình quản lý dock hiện đại đều chỉ lắng nghe tín hiệu `Update`).
 
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -128,8 +129,196 @@ fn publisher_loop() {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+mod win_taskbar {
+    use std::ptr;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteObject,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateIconIndirect, DestroyIcon, EnumWindows, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO,
+        FlashWindowEx, GW_OWNER, GetWindow, GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL,
+        ICONINFO, IsWindowVisible, SendMessageW, WM_SETICON,
+    };
+
+    use crate::system::tray::{
+        badge_label, bake_badge, base_icon_rgba, rgba_to_premultiplied_bgra, unread_total,
+    };
+
+    use super::POLL;
+
+    static LAST_BIG_ICON: AtomicIsize = AtomicIsize::new(0);
+    static LAST_SMALL_ICON: AtomicIsize = AtomicIsize::new(0);
+
+    unsafe extern "system" fn enum_find_main_wnd(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        // Bỏ qua cửa sổ con/owned (tooltip, popup, tray message window).
+        if !GetWindow(hwnd, GW_OWNER).is_null() {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == std::process::id() {
+            let out = lparam as *mut HWND;
+            if !out.is_null() {
+                *out = hwnd;
+            }
+            return 0; // dừng duyệt
+        }
+        1
+    }
+
+    pub(super) fn find_main_hwnd() -> HWND {
+        let mut found: HWND = ptr::null_mut();
+        unsafe {
+            EnumWindows(
+                Some(enum_find_main_wnd),
+                (&mut found as *mut HWND) as LPARAM,
+            );
+        }
+        found
+    }
+
+    unsafe fn create_hicon(base_rgba: &[u8], size: usize, unread: i64) -> HICON {
+        let mut rgba = base_rgba.to_vec();
+        let lbl = badge_label(unread);
+        if !lbl.is_empty() {
+            bake_badge(&mut rgba, size, &lbl);
+        }
+        let bgra = rgba_to_premultiplied_bgra(&rgba);
+
+        let mut bmi: BITMAPINFO = core::mem::zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size as i32,
+            biHeight: -(size as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: bgra.len() as u32,
+            ..Default::default()
+        };
+
+        let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+        let hbm_color = CreateDIBSection(
+            ptr::null_mut(),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            ptr::null_mut(),
+            0,
+        );
+        if hbm_color.is_null() || bits.is_null() {
+            if !hbm_color.is_null() {
+                DeleteObject(hbm_color);
+            }
+            return ptr::null_mut();
+        }
+        ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
+
+        let mask_bytes = vec![0u8; (size * size) / 8];
+        let hbm_mask = CreateBitmap(
+            size as i32,
+            size as i32,
+            1,
+            1,
+            mask_bytes.as_ptr() as *const core::ffi::c_void,
+        );
+        if hbm_mask.is_null() {
+            DeleteObject(hbm_color);
+            return ptr::null_mut();
+        }
+
+        let ii = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let hicon = CreateIconIndirect(&ii);
+        DeleteObject(hbm_color);
+        DeleteObject(hbm_mask);
+        hicon
+    }
+
+    pub(super) fn publisher_loop() {
+        let Some((base_big, big_sz)) = base_icon_rgba(64) else {
+            return;
+        };
+        let Some((base_small, small_sz)) = base_icon_rgba(32) else {
+            return;
+        };
+        let mut last_count: Option<i64> = None;
+        let mut last_hwnd: isize = 0;
+
+        loop {
+            let hwnd = find_main_hwnd();
+            let count = unread_total().max(0);
+            if !hwnd.is_null() && (last_count != Some(count) || last_hwnd != hwnd as isize) {
+                unsafe {
+                    let hbig = create_hicon(&base_big, big_sz, count);
+                    if !hbig.is_null() {
+                        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, hbig as isize);
+                        let prev = LAST_BIG_ICON.swap(hbig as isize, Ordering::SeqCst);
+                        if prev != 0 && prev != hbig as isize {
+                            DestroyIcon(prev as HICON);
+                        }
+                    }
+                    let hsmall = create_hicon(&base_small, small_sz, count);
+                    if !hsmall.is_null() {
+                        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, hsmall as isize);
+                        let prev = LAST_SMALL_ICON.swap(hsmall as isize, Ordering::SeqCst);
+                        if prev != 0 && prev != hsmall as isize {
+                            DestroyIcon(prev as HICON);
+                        }
+                    }
+                }
+                last_count = Some(count);
+                last_hwnd = hwnd as isize;
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
+    pub(super) fn flash_taskbar() {
+        let hwnd = find_main_hwnd();
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            let info = FLASHWINFO {
+                cbSize: core::mem::size_of::<FLASHWINFO>() as u32,
+                hwnd,
+                dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+                uCount: 3,
+                dwTimeout: 0,
+            };
+            FlashWindowEx(&info);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn publisher_loop() {
+    win_taskbar::publisher_loop();
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn publisher_loop() {}
+
+/// Nhấp nháy icon Cilo trên thanh Taskbar Windows khi có tin nhắn mới lúc cửa sổ không focus.
+pub fn flash_taskbar() {
+    #[cfg(target_os = "windows")]
+    win_taskbar::flash_taskbar();
+}
 
 /// Watcher resync: nghe dock bật lại (`com.canonical.Unity` có owner mới) và
 /// re-emit state hiện tại — badge sống qua restart dock/re-login mà không cần

@@ -93,11 +93,13 @@ pub struct SystemManager;
 impl SystemManager {
     /// Khởi tạo notification, sounds, emoji assets, desktop entry (appicon) và system tray.
     pub fn install(event_tx: EventTx) {
+        notification::init_platform();
         notification::set_event_tx(event_tx.clone());
         sound::prepare(&sound::sounds_dir());
         ensure_bundled_emoji_assets_in(&window_state::shell_data_dir());
         appicon::ensure_installed();
         tray::install(event_tx);
+        dock_badge::ensure_publisher();
     }
 
     /// Tổng unread: cập nhật tray icon badge + DBus Unity LauncherEntry dock badge.
