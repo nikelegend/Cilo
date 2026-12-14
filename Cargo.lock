@@ -947,6 +947,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "cilo"
+version = "1.1.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "base64 0.22.1",
+ "cpal",
+ "embed-resource",
+ "futures-lite",
+ "gpui-component",
+ "gpui-pre",
+ "gpui-pre-platform",
+ "image",
+ "ksni",
+ "mimalloc",
+ "notify-rust",
+ "open",
+ "reqwest",
+ "rfd",
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "smallvec",
+ "time",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows-sys 0.61.2",
+ "zalo-app",
+ "zalo-core",
+ "zbus 6.5.0",
+]
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5773,6 +5809,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9252,6 +9294,7 @@ dependencies = [
  "keyring",
  "libc",
  "md5",
+ "qrcode",
  "reqwest",
  "rusqlite",
  "serde",
@@ -9307,42 +9350,6 @@ dependencies = [
  "libc",
  "opus",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cilo"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "arboard",
- "base64 0.22.1",
- "cpal",
- "embed-resource",
- "futures-lite",
- "gpui-component",
- "gpui-pre",
- "gpui-pre-platform",
- "image",
- "ksni",
- "mimalloc",
- "notify-rust",
- "open",
- "reqwest",
- "rfd",
- "ring",
- "semver",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "smallvec",
- "time",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "windows-sys 0.61.2",
- "zalo-app",
- "zalo-core",
- "zbus 6.5.0",
 ]
 
 [[package]]

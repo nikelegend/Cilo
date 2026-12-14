@@ -265,6 +265,9 @@ fn configure_safe_stdio_log() {
 }
 
 fn main() {
+    // Dọn dữ liệu cũ ở ổ cũ sau khi người dùng di chuyển thư mục dữ liệu (trước khi mở log/DB mới).
+    zalo_app::cleanup_pending_old_data_dir();
+
     // Chế độ kiểm tra API liên tục không cần mở GUI (`--api-check` / `--api-watch [giây]`
     // hoặc `CILO_API_CHECK=1` / `CILO_API_WATCH=60`).
     if let Some(watch_secs) = selftest::cli_api_check_mode() {

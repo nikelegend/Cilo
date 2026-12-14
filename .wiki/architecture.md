@@ -11,7 +11,11 @@
   - `crates/zalo-media`: Opus / H264 / audio & video device capture.
 
 ## Data & Keyring Paths
-- **App data dir:** `<OS data dir>/io.cilo.Cilo`
+- **Base OS data dir (`base_data_dir()`):** `<OS data dir>/io.cilo.Cilo`
+- **Custom data dir (`default_data_dir()`):**
+  - Supports moving all Cilo data (`accounts/`, `zalo-lite.db*`, `thumbs/`, `rich-cache/`, `session.json`, `emoji-*`, logs, settings) to another drive/folder via Settings → **Chung → Tải xuống & lưu trữ → Thư mục dữ liệu (DB & cache)** (or `CILO_DATA_DIR` env var).
+  - Stores a small pointer file `<base_data_dir>/data-dir.txt` pointing to the custom directory.
+  - `migrate_data_dir()` copies only known Cilo data entries (`CILO_DATA_ENTRIES`) to the target folder, updates `data-dir.txt`, and writes `.cilo-cleanup-old.txt` so `cleanup_pending_old_data_dir()` safely frees old Cilo data on drive `C:` at the next startup (avoiding Windows SQLite/`app.log` file lock errors and never deleting unrelated user files).
 - **OS Keyring service:** `io.cilo.Cilo` (single 32-byte `master_key_v1`, HKDF salt `cilo-vault-v1`)
 - **Windows autostart:** `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Cilo` (default: off)
 - **Windows installer:** `packaging/windows/cilo.iss` (`AppId={{B80718AC-0E0C-404C-9B92-089F75B6F071}`)
@@ -34,5 +38,4 @@
   - Handles Zalo's 2-step QR rotation (`error_code: -20`, `"Vui lòng thử lại QR mới."` returning `ntk` token without `base64_qr` alongside `uid`): classifies as `QrStatus::NewQr` first, wraps `ntk` into `http://zaloapp.com/qr/l?tk=<ntk>`, renders PNG locally via `qrcode` + `image`, updates UI immediately, and polls the rotated `chk_wait_scan` without delay.
   - Clears stale cookies before `request_qr`, sanitizes hostname, strips `Max-Age<=0`/`Expires=1970` cookies in `absorb_cookies`, omits empty `cookie:` header on `poll_scan`, treats `error_code: 18012` (`"Invalid status"` on `pc-status` right after scan) as `Waiting` instead of `Expired`, handles iOS `classify_scan_response` + `classify_confirm_response`, and logs QR state transitions to `app.log`.
 - **Release CI (`.github/workflows/release.yml`):**
-  - Builds 2 targets by default on `v*` tag push: `windows` (x64) and `macos-arm64` (Apple Silicon).
-  - Linux jobs (`linux-deb-appimage`, `linux-rpm`) are temporarily opt-in via manual `workflow_dispatch` only; macOS Intel (`x64`) is removed.
+  - Builds 4 targets on `v*` tag push (public repo = unlimited GitHub Actions minutes): `linux-deb-appimage`, `linux-rpm`, `windows` (x64), and `macos-arm64` (Apple Silicon). macOS Intel (`x64`) remains removed.

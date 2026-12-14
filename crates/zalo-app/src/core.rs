@@ -668,7 +668,40 @@ pub fn data_dir_from(
     Ok(base.join("io.cilo.Cilo"))
 }
 
-pub fn default_data_dir() -> Result<PathBuf, String> {
+const DATA_DIR_POINTER_FILE: &str = "data-dir.txt";
+const DATA_DIR_CLEANUP_MARKER: &str = ".cilo-cleanup-old.txt";
+
+/// Các mục dữ liệu do Cilo tạo ra trong `data_dir` (chỉ dọn đúng danh sách này khi chuyển thư mục
+/// để tuyệt đối không xoá nhầm tệp cá nhân nếu người dùng chọn chung thư mục với Downloads).
+const CILO_DATA_ENTRIES: &[&str] = &[
+    "accounts",
+    "thumbs",
+    "rich-cache",
+    "paste",
+    "zalo-lite.db",
+    "zalo-lite.db-wal",
+    "zalo-lite.db-shm",
+    "session.json",
+    "shell-settings.json",
+    "window-state.json",
+    "media-rot.json",
+    "cilo-packs.json",
+    "emoji-map.json",
+    "emoji-sprite.png",
+    "emoji-sprite.webp",
+    "app.log",
+    "app.log.old",
+    "sync.log",
+    "sync.log.1",
+    "ws.log",
+    "call.log",
+    "call.log.1",
+    "group.log",
+    "ui.log",
+];
+
+/// Thư mục dữ liệu gốc mặc định theo hệ điều hành (không phụ thuộc `data-dir.txt`).
+pub fn base_data_dir() -> Result<PathBuf, String> {
     #[cfg(target_os = "windows")]
     {
         if let Some(p) = std::env::var_os("APPDATA")
@@ -703,6 +736,197 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
     let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     data_dir_from(xdg, home)
+}
+
+/// Đọc đường dẫn thư mục dữ liệu tuỳ chỉnh từ `<base_data_dir>/data-dir.txt` (nếu có).
+pub fn custom_data_dir_override() -> Option<PathBuf> {
+    let base = base_data_dir().ok()?;
+    let ptr = base.join(DATA_DIR_POINTER_FILE);
+    let raw = std::fs::read_to_string(ptr).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_absolute() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Kiểm tra Cilo hiện có đang dùng thư mục dữ liệu tuỳ chỉnh (khác mặc định ổ hệ thống) hay không.
+pub fn is_custom_data_dir() -> bool {
+    custom_data_dir_override().is_some()
+}
+
+pub fn default_data_dir() -> Result<PathBuf, String> {
+    if let Some(env_p) = std::env::var_os("CILO_DATA_DIR")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+    {
+        return Ok(env_p);
+    }
+    if let Some(custom) = custom_data_dir_override() {
+        return Ok(custom);
+    }
+    base_data_dir()
+}
+
+fn paths_equivalent(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => {
+            #[cfg(target_os = "windows")]
+            {
+                a.to_string_lossy()
+                    .trim_end_matches(['\\', '/'])
+                    .eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches(['\\', '/']))
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                a.to_string_lossy().trim_end_matches('/')
+                    == b.to_string_lossy().trim_end_matches('/')
+            }
+        }
+    }
+}
+
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("không tạo được thư mục {}: {e}", dst.display()))?;
+    let entries = std::fs::read_dir(src)
+        .map_err(|e| format!("không đọc được thư mục {}: {e}", src.display()))?;
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == DATA_DIR_POINTER_FILE
+            || name_str == DATA_DIR_CLEANUP_MARKER
+            || name_str == ".cilo-write-test"
+            || name_str.ends_with(".tmp")
+        {
+            continue;
+        }
+        let from = ent.path();
+        let to = dst.join(&name);
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if ft.is_file() {
+            if let Err(e) = std::fs::copy(&from, &to) {
+                // Tệp log đang bị tiến trình giữ mở trên Windows: bỏ qua nhẹ nhàng, không làm hỏng di chuyển.
+                if name_str.ends_with(".log") || name_str.ends_with(".log.old") || name_str.ends_with(".log.1") {
+                    continue;
+                }
+                return Err(format!("không sao chép được {}: {e}", from.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Di chuyển toàn bộ dữ liệu Cilo (DB SQLCipher, tài khoản, cache ảnh/emoji, cài đặt) sang `target_dir`.
+/// Ghi con trỏ `<base_data_dir>/data-dir.txt` và đánh dấu dọn dữ liệu cũ ở lần khởi động kế tiếp
+/// (tránh lỗi Windows khoá handle SQLite/`app.log` khi ứng dụng đang chạy).
+pub fn migrate_data_dir(target_dir: &std::path::Path) -> Result<PathBuf, String> {
+    if !target_dir.is_absolute() {
+        return Err("Đường dẫn thư mục dữ liệu phải là đường dẫn tuyệt đối".into());
+    }
+    let current = default_data_dir()?;
+    let base = base_data_dir()?;
+    if paths_equivalent(&current, target_dir) {
+        return Err("Thư mục đích trùng với thư mục dữ liệu hiện tại".into());
+    }
+    if target_dir.starts_with(&current) {
+        return Err("Không thể chọn thư mục con nằm bên trong thư mục dữ liệu hiện tại".into());
+    }
+
+    std::fs::create_dir_all(target_dir)
+        .map_err(|e| format!("Không tạo được thư mục đích {}: {e}", target_dir.display()))?;
+    let probe = target_dir.join(".cilo-write-test");
+    std::fs::write(&probe, b"ok")
+        .map_err(|e| format!("Không có quyền ghi vào {}: {e}", target_dir.display()))?;
+    let _ = std::fs::remove_file(&probe);
+
+    // Chỉ sao chép các mục dữ liệu thuộc về Cilo từ thư mục hiện tại sang thư mục đích.
+    for entry_name in CILO_DATA_ENTRIES {
+        let src = current.join(entry_name);
+        if !src.exists() {
+            continue;
+        }
+        let dst = target_dir.join(entry_name);
+        if src.is_dir() {
+            copy_dir_recursive(&src, &dst)?;
+        } else if src.is_file() {
+            if let Err(e) = std::fs::copy(&src, &dst) {
+                if entry_name.ends_with(".log")
+                    || entry_name.ends_with(".log.old")
+                    || entry_name.ends_with(".log.1")
+                {
+                    continue;
+                }
+                return Err(format!("Không sao chép được {}: {e}", src.display()));
+            }
+        }
+    }
+
+    // Cập nhật con trỏ `data-dir.txt` ở thư mục gốc hệ điều hành.
+    std::fs::create_dir_all(&base)
+        .map_err(|e| format!("Không tạo được thư mục cấu hình {}: {e}", base.display()))?;
+    let ptr = base.join(DATA_DIR_POINTER_FILE);
+    if paths_equivalent(target_dir, &base) {
+        let _ = std::fs::remove_file(&ptr);
+    } else {
+        let tmp = base.join(format!("{DATA_DIR_POINTER_FILE}.tmp"));
+        std::fs::write(&tmp, target_dir.to_string_lossy().as_bytes())
+            .map_err(|e| format!("Không ghi được con trỏ thư mục dữ liệu: {e}"))?;
+        let _ = std::fs::remove_file(&ptr);
+        std::fs::rename(&tmp, &ptr)
+            .map_err(|e| format!("Không lưu được con trỏ thư mục dữ liệu: {e}"))?;
+    }
+
+    // Ghi dấu để dọn dữ liệu cũ ở ổ cũ ngay khi Cilo khởi động lại (lúc file DB đã được giải phóng).
+    let marker = target_dir.join(DATA_DIR_CLEANUP_MARKER);
+    let _ = std::fs::write(&marker, current.to_string_lossy().as_bytes());
+
+    Ok(target_dir.to_path_buf())
+}
+
+/// Dọn dữ liệu cũ còn lại sau lần di chuyển thư mục dữ liệu trước (gọi sớm lúc khởi động, trước khi mở DB).
+/// Không bao giờ xoá `data-dir.txt` hay tệp cá nhân không thuộc Cilo.
+pub fn cleanup_pending_old_data_dir() {
+    let Ok(current) = default_data_dir() else {
+        return;
+    };
+    let marker = current.join(DATA_DIR_CLEANUP_MARKER);
+    let Ok(raw) = std::fs::read_to_string(&marker) else {
+        return;
+    };
+    let _ = std::fs::remove_file(&marker);
+    let old_str = raw.trim();
+    if old_str.is_empty() {
+        return;
+    }
+    let old_dir = PathBuf::from(old_str);
+    if !old_dir.exists() || paths_equivalent(&old_dir, &current) {
+        return;
+    }
+    for entry_name in CILO_DATA_ENTRIES {
+        let p = old_dir.join(entry_name);
+        if !p.exists() {
+            continue;
+        }
+        if p.is_dir() {
+            let _ = std::fs::remove_dir_all(&p);
+        } else {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
 }
 
 #[cfg(test)]

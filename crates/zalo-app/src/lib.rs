@@ -23,7 +23,10 @@ pub mod sync;
 pub mod vault;
 pub mod video_decode;
 
-pub use core::{default_data_dir, data_dir_from, AppCore, EventTx};
+pub use core::{
+    base_data_dir, cleanup_pending_old_data_dir, custom_data_dir_override, data_dir_from,
+    default_data_dir, is_custom_data_dir, migrate_data_dir, AppCore, EventTx,
+};
 
 /// Thông báo chung cho các module chưa port ở G0.
 pub const NOT_SUPPORTED_G0: &str = "chưa hỗ trợ G0";

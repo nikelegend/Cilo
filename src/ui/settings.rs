@@ -527,6 +527,8 @@ pub struct SettingsModalView {
     qr_input: Entity<InputState>,
     qr_edit_input: Entity<InputState>,
     editing_qr_idx: Option<usize>,
+    data_dir_moving: bool,
+    data_dir_needs_restart: bool,
     last_lang: Lang,
     _subs: Vec<Subscription>,
 }
@@ -603,6 +605,8 @@ impl SettingsModalView {
             qr_input,
             qr_edit_input,
             editing_qr_idx: None,
+            data_dir_moving: false,
+            data_dir_needs_restart: false,
             last_lang: lang,
             _subs: subs,
         }
@@ -739,6 +743,82 @@ impl SettingsModalView {
         cx.notify();
     }
 
+    fn start_move_data_dir(&mut self, target: PathBuf, cx: &mut Context<Self>) {
+        if self.data_dir_moving {
+            return;
+        }
+        self.data_dir_moving = true;
+        cx.notify();
+        let store = self.store.clone();
+        let lang = store.read(cx).lang();
+        let view = cx.entity().downgrade();
+        cx.spawn(async move |_, cx: &mut AsyncApp| {
+            let res = crate::app::spawn_bg(async move {
+                tokio::task::spawn_blocking(move || zalo_app::migrate_data_dir(&target))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Lỗi tác vụ di chuyển dữ liệu: {e}")))
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+
+            let _ = view.update(cx, |this, cx| {
+                this.data_dir_moving = false;
+                match res {
+                    Ok(dest) => {
+                        this.data_dir_needs_restart = true;
+                        let msg = if lang.is_en() {
+                            format!(
+                                "Data moved to {} — click Restart to apply",
+                                dest.display()
+                            )
+                        } else {
+                            format!(
+                                "Đã chuyển dữ liệu sang {} — bấm Khởi động lại để áp dụng",
+                                dest.display()
+                            )
+                        };
+                        store.update(cx, |s, cx| s.show_toast(msg, false, cx));
+                    }
+                    Err(e) => {
+                        store.update(cx, |s, cx| s.show_toast(e, true, cx));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn restart_app_now(&self, cx: &mut Context<Self>) {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        let spawn_res = {
+            if let Some(bundle) = exe
+                .ancestors()
+                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+            {
+                std::process::Command::new("open")
+                    .arg("-n")
+                    .arg(bundle)
+                    .spawn()
+            } else {
+                std::process::Command::new(&exe).spawn()
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let spawn_res = std::process::Command::new(&exe).spawn();
+
+        if let Err(e) = spawn_res {
+            let msg = format!("Không thể tự khởi động lại Cilo: {e}");
+            self.store.update(cx, |s, cx| s.show_toast(msg, true, cx));
+            return;
+        }
+        crate::system::mark_quitting();
+        cx.quit();
+    }
+
     // -----------------------------------------------------------------------
     // Tab 1: Chung (General)
     // -----------------------------------------------------------------------
@@ -748,6 +828,7 @@ impl SettingsModalView {
         lang: Lang,
         cfg: &window_state::ShellSettings,
         pal: Palette,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let cur_lang = lang.code();
         let cur_theme = cfg.theme.clone();
@@ -1183,6 +1264,204 @@ impl SettingsModalView {
                                     })
                                     .child(icon(IconKind::PieChart, 12.5, pie_fg))
                                     .child(t(lang, "Dung lượng", "Storage"))
+                            }),
+                    )
+            })
+            .child({
+                let cur_data_dir = zalo_app::default_data_dir()
+                    .unwrap_or_else(|_| std::env::temp_dir().join("io.cilo.Cilo"));
+                let cur_data_str = cur_data_dir.to_string_lossy().to_string();
+                let is_custom_data = zalo_app::is_custom_data_dir();
+                let moving = self.data_dir_moving;
+                let needs_restart = self.data_dir_needs_restart;
+                let title_pick = t(
+                    lang,
+                    "Chọn thư mục lưu dữ liệu Cilo (DB, cache)",
+                    "Choose Cilo app data folder (DB, cache)",
+                )
+                .to_string();
+                let sub_text = if moving {
+                    t(
+                        lang,
+                        "Đang sao chép dữ liệu sang thư mục mới…",
+                        "Copying data to the new folder…",
+                    )
+                    .to_string()
+                } else if needs_restart {
+                    if lang.is_en() {
+                        format!("{cur_data_str} · Restart to apply")
+                    } else {
+                        format!("{cur_data_str} · Khởi động lại để áp dụng")
+                    }
+                } else {
+                    cur_data_str
+                };
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(11.0))
+                    .bg(pal.surface2)
+                    .border_1()
+                    .border_color(if needs_restart {
+                        hexa(0x22c55e, 0.45)
+                    } else {
+                        pal.border
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(icon(IconKind::Folder, 16.0, pal.accent_fg))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text)
+                                    .child(t(
+                                        lang,
+                                        "Thư mục dữ liệu (DB & cache)",
+                                        "App data folder (DB & cache)",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(if needs_restart {
+                                        pal.green
+                                    } else {
+                                        pal.muted
+                                    })
+                                    .truncate()
+                                    .child(sub_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .when(needs_restart, |el| {
+                                el.child(
+                                    div()
+                                        .id("set-datadir-restart")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(7.0))
+                                        .bg(pal.green)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(hex(0xffffff))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.restart_app_now(cx);
+                                        }))
+                                        .child(icon(IconKind::Refresh, 12.0, hex(0xffffff)))
+                                        .child(t(lang, "Khởi động lại", "Restart")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("set-datadir-pick")
+                                    .px(px(9.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .bg(hexa(0x0b7cff, if pal.is_dark { 0.14 } else { 0.08 }))
+                                    .border_1()
+                                    .border_color(hexa(0x0b7cff, 0.24))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.accent_fg)
+                                    .when(!moving, |el| {
+                                        let init_dir = cur_data_dir.clone();
+                                        let title = title_pick.clone();
+                                        el.cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(hexa(
+                                                    0x0b7cff,
+                                                    if pal.is_dark { 0.22 } else { 0.14 },
+                                                ))
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if this.data_dir_moving {
+                                                    return;
+                                                }
+                                                let init = init_dir.clone();
+                                                let t_str = title.clone();
+                                                let view = cx.entity().downgrade();
+                                                cx.spawn(async move |_, cx: &mut AsyncApp| {
+                                                    let picked =
+                                                        crate::app::spawn_bg(async move {
+                                                            crate::app::pick_folder_native(
+                                                                &t_str,
+                                                                Some(&init),
+                                                            )
+                                                            .await
+                                                        })
+                                                        .await
+                                                        .ok()
+                                                        .flatten();
+                                                    if let Some(dir) = picked {
+                                                        let _ = view.update(cx, |this, cx| {
+                                                            this.start_move_data_dir(
+                                                                PathBuf::from(dir),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                })
+                                                .detach();
+                                            }))
+                                    })
+                                    .when(moving, |el| el.opacity(0.6))
+                                    .child(icon(IconKind::Folder, 12.5, pal.accent_fg))
+                                    .child(if moving {
+                                        t(lang, "Đang chuyển…", "Moving…")
+                                    } else {
+                                        t(lang, "Di chuyển", "Move")
+                                    }),
+                            )
+                            .when(is_custom_data && !moving, |el| {
+                                el.child(
+                                    div()
+                                        .id("set-datadir-reset")
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(px(7.0))
+                                        .bg(pal.surface)
+                                        .border_1()
+                                        .border_color(pal.border)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_size(px(11.5))
+                                        .text_color(pal.muted)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(pal.surface3))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Ok(base) = zalo_app::base_data_dir() {
+                                                this.start_move_data_dir(base, cx);
+                                            }
+                                        }))
+                                        .child(icon(IconKind::Refresh, 11.5, pal.muted))
+                                        .child(t(lang, "Mặc định", "Reset")),
+                                )
                             }),
                     )
             })
@@ -2873,7 +3152,7 @@ impl Render for SettingsModalView {
         }
 
         let body: AnyElement = match self.tab {
-            SettingsTab::General => self.render_general_tab(lang, &cfg, pal),
+            SettingsTab::General => self.render_general_tab(lang, &cfg, pal, cx),
             SettingsTab::Privacy => {
                 self.render_privacy_tab(lang, &cfg, hidden_pin_count, pal, cx)
             }
