@@ -673,10 +673,24 @@ impl ComposerView {
                     let is_composing = input.read(cx).is_composing();
                     let mut val = input.read(cx).value().to_string();
 
-                    // Tự chuyển mã biểu cảm tức thì (vd `:D`, `:))`, `/-heart`) CHỈ KHI không đang IME composition
-                    // để bảo vệ tuyệt đối bộ gõ tiếng Việt fcitx5/unikey/bamboo trên Wayland.
-                    let fmt_open_now = store_in.read(cx).composer_fmt_open;
-                    if !is_composing && !fmt_open_now {
+                    let (fmt_open_now, prev_len, prev_has_text) = {
+                        let s = store_in.read(cx);
+                        (
+                            s.composer_fmt_open,
+                            s.draft.len(),
+                            !s.draft.trim().is_empty(),
+                        )
+                    };
+
+                    // Tự chuyển mã biểu cảm tức thì (vd `:D`, `:))`, `/-heart`) CHỈ KHI:
+                    // - không đang IME composition,
+                    // - đang gõ thêm ký tự (`val.len() > prev_len`, tuyệt đối không chạy khi đang bấm Backspace xoá nhanh),
+                    // - và vừa gõ ký tự phân tách từ (space/tab/newline) để không can thiệp giữa luồng SendInput của EVKey/UniKey.
+                    if !is_composing
+                        && !fmt_open_now
+                        && val.len() > prev_len
+                        && val.ends_with([' ', '\n', '\t'])
+                    {
                         if let Some(converted) = emoji_shortcode::convert_instant_shortcode(&val) {
                             if converted != val {
                                 val = converted.clone();
@@ -691,27 +705,33 @@ impl ComposerView {
                     }
 
                     // Đồng bộ `store.draft` & `rich_styles_json` (giữ nguyên định dạng từng vùng chữ cũ).
-                    // KHÔNG gọi `cx.notify()` trên `AppStore` toàn cục (không có view nào ngoài ComposerView
-                    // vẽ `s.draft`) để tránh vẽ lại toàn bộ Sidebar + ChatPane + Info trên từng phím gõ!
-                    let (picker_open, pick_tab, emo_sugg) = store_in.update(cx, |s, _cx| {
-                        let prev = std::mem::replace(&mut s.draft, val.clone());
-                        s.composer_fmt.sync_text_edit(&prev, &s.draft);
-                        if s.composer_fmt_open || s.composer_fmt.has_any() {
-                            s.rich_styles_json = s.composer_fmt.to_zalo_styles_json(&s.draft);
-                        } else {
-                            s.rich_styles_json = None;
-                        }
-                        let emo_sugg = if val.contains(':') {
-                            compute_emoji_suggestions(&val, &s.emoji_entries)
-                        } else {
-                            (None, Vec::new())
-                        };
-                        (s.sticker_open, s.pick_tab, emo_sugg)
-                    });
-                    sync_editor_decorations(&store_in, &input, cx);
+                    // KHÔNG gọi `cx.notify()` trên `AppStore` toàn cục và KHÔNG chạy `set_decorations`
+                    // khi đang gõ văn bản thuần để giữ luồng phím EVKey/UniKey dưới < 0.1ms/phím.
+                    let (picker_open, pick_tab, emo_sugg, has_fmt) =
+                        store_in.update(cx, |s, _cx| {
+                            let prev = std::mem::replace(&mut s.draft, val.clone());
+                            let has_fmt = s.composer_fmt_open || s.composer_fmt.has_any();
+                            if has_fmt {
+                                s.composer_fmt.sync_text_edit(&prev, &s.draft);
+                                s.rich_styles_json =
+                                    s.composer_fmt.to_zalo_styles_json(&s.draft);
+                            } else if s.rich_styles_json.is_some() {
+                                s.rich_styles_json = None;
+                            }
+                            let emo_sugg = if val.contains(':') {
+                                compute_emoji_suggestions(&val, &s.emoji_entries)
+                            } else {
+                                (None, Vec::new())
+                            };
+                            (s.sticker_open, s.pick_tab, emo_sugg, has_fmt)
+                        });
+                    if has_fmt {
+                        sync_editor_decorations(&store_in, &input, cx);
+                    }
 
                     // Gửi typing ping có điều tiết (tối đa 1 lần / 2.5 giây).
-                    if !val.trim().is_empty() {
+                    let has_text = !val.trim().is_empty();
+                    if has_text {
                         let should_ping = this
                             .last_typing_ping
                             .map(|t0| t0.elapsed() >= Duration::from_millis(2500))
@@ -724,12 +744,22 @@ impl ComposerView {
 
                     // Cập nhật gợi ý `:shortcode:` emoji (0 clone `emoji_entries`).
                     let (start, items) = emo_sugg;
+                    let emo_changed = this.emoji_suggest_start != start
+                        || this.emoji_suggestions.len() != items.len();
                     this.emoji_suggest_start = start;
                     this.emoji_suggestions = items;
 
                     // Gợi ý sticker tự động theo cụm từ mới / emoji (vẫn bật khi đang mở tab Emoji!).
+                    let had_stickers = !this.suggested_stickers.is_empty();
                     this.refresh_sticker_suggestions(&val, picker_open && pick_tab != 1, cx);
-                    cx.notify();
+                    let stickers_changed = had_stickers != !this.suggested_stickers.is_empty();
+
+                    // Chỉ re-render ComposerView khi trạng thái UI bên ngoài Textarea thực sự đổi
+                    // (nút Gửi bật/tắt, gợi ý emoji/sticker đổi, hoặc đang dùng Rich Text).
+                    // Bản thân Textarea đã tự vẽ lại trực tiếp — tránh nghẽn main thread làm lệch nhịp EVKey!
+                    if prev_has_text != has_text || emo_changed || stickers_changed || has_fmt {
+                        cx.notify();
+                    }
                 }
                 InputEvent::PressEnter { secondary, shift } => {
                     let is_composing = input.read(cx).is_composing();
