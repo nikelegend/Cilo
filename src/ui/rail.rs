@@ -210,6 +210,9 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         unseen_notifs,
         trash_count,
         settings_open,
+        sync_open,
+        sync_running,
+        sync_percent,
         has_update_notice,
         update_ready,
         update_version,
@@ -243,6 +246,9 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             s.unread_notifications_count() as i64,
             trash_count,
             s.settings_open,
+            s.sync_open,
+            s.sync_progress.running,
+            s.sync_progress.percent,
             has_update_notice,
             update_ready,
             update_version,
@@ -575,6 +581,99 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         );
     }
 
+    // Nút Đồng bộ tin nhắn đặt ngay trên nút Thiết lập để luôn mở lại được popup đồng bộ bất cứ lúc nào.
+    let st_sync = store.clone();
+    let sync_tooltip: SharedString = if sync_running {
+        if lang.is_en() {
+            format!("Sync messages · Running ({sync_percent}%)").into()
+        } else {
+            format!("Đồng bộ tin nhắn · Đang chạy ({sync_percent}%)").into()
+        }
+    } else {
+        t(lang, "Đồng bộ tin nhắn", "Sync messages").into()
+    };
+    let (sync_bg, sync_border, sync_icon_color, sync_hover_bg) = if sync_open || sync_running {
+        (
+            if pal.is_dark {
+                pal.accent_soft
+            } else {
+                pal.rail_active
+            },
+            if pal.is_dark {
+                hexa(0x3f9bff, 0.42)
+            } else {
+                hexa(0xffffff, 0.34)
+            },
+            hex(0xffffff),
+            if pal.is_dark {
+                hexa(0x0b7cff, 0.24)
+            } else {
+                pal.rail_active
+            },
+        )
+    } else {
+        (
+            if pal.is_dark {
+                hexa(0x0b7cff, 0.09)
+            } else {
+                hexa(0xffffff, 0.14)
+            },
+            if pal.is_dark {
+                hexa(0x0b7cff, 0.18)
+            } else {
+                hexa(0xffffff, 0.24)
+            },
+            if pal.is_dark {
+                pal.accent_fg
+            } else {
+                hex(0xffffff)
+            },
+            if pal.is_dark {
+                hexa(0x0b7cff, 0.22)
+            } else {
+                hexa(0xffffff, 0.22)
+            },
+        )
+    };
+    let mut btn_sync = div()
+        .id("rail-btn-sync")
+        .relative()
+        .size(px(42.0))
+        .rounded(px(11.0))
+        .bg(sync_bg)
+        .border_1()
+        .border_color(sync_border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .hover(move |s| s.bg(sync_hover_bg))
+        .tooltip(move |window, cx| Tooltip::new(sync_tooltip.clone()).build(window, cx))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            st_sync.update(cx, |s, cx| {
+                s.close_popovers();
+                s.sync_open = true;
+                cx.notify();
+            });
+        })
+        .child(icon(IconKind::Sync, 18.0, sync_icon_color));
+
+    if sync_running {
+        btn_sync = btn_sync.child(
+            div()
+                .absolute()
+                .top(px(5.0))
+                .right(px(5.0))
+                .size(px(9.0))
+                .rounded_full()
+                .bg(pal.green)
+                .border_2()
+                .border_color(pal.rail),
+        );
+    }
+
     let _ = rail_tab_label(current_tab, lang);
 
     div()
@@ -596,6 +695,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         .child(tab_notifs)
         .child(tab_trash)
         .child(div().flex_1())
+        .child(btn_sync)
         .child(btn_settings)
         .into_any_element()
 }

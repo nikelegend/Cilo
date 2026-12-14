@@ -39,6 +39,8 @@
 - **Taskbar Unread Badge & Flash (`src/system/dock_badge.rs`):**
   - `win_taskbar::publisher_loop()` locates the main visible window via `EnumWindows` and updates `WM_SETICON` (`ICON_BIG` 64×64 + `ICON_SMALL` 32×32) with pixel-baked red unread count badges whenever `tray::unread_total()` changes, destroying previous `HICON` handles cleanly.
   - `dock_badge::flash_taskbar()` invokes `FlashWindowEx` (`FLASHW_TRAY | FLASHW_TIMERNOFG`, 3 flashes) on incoming messages/calls when the window is unfocused.
+- **Sync Modal Access (`src/ui/rail.rs`, `src/ui/settings.rs`):**
+  - Dedicated **Sync (`rail-btn-sync`)** button on the left navigation rail above Settings (with live green dot & percentage tooltip while syncing) and a **Đồng bộ** shortcut in Settings → Chung → Tải xuống & lưu trữ so users can reopen the sync popup anytime.
 
 ## Release CI & QR Login Flow
 - **QR Login (`crates/zalo-core/src/qr.rs`, `crates/zalo-core/src/webqr.rs`, `crates/zalo-app/src/session.rs`):**

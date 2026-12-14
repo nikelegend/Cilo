@@ -1264,6 +1264,37 @@ impl SettingsModalView {
                                     })
                                     .child(icon(IconKind::PieChart, 12.5, pie_fg))
                                     .child(t(lang, "Dung lượng", "Storage"))
+                            })
+                            .child({
+                                let st_sync_open = self.store.clone();
+                                div()
+                                    .id("set-open-sync")
+                                    .px(px(9.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .bg(hexa(0x22c55e, if pal.is_dark { 0.16 } else { 0.10 }))
+                                    .border_1()
+                                    .border_color(hexa(0x22c55e, 0.28))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.green)
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(hexa(0x22c55e, if pal.is_dark { 0.24 } else { 0.16 }))
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        st_sync_open.update(cx, |s, cx| {
+                                            s.settings_open = false;
+                                            s.sync_open = true;
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(icon(IconKind::Sync, 12.5, pal.green))
+                                    .child(t(lang, "Đồng bộ", "Sync"))
                             }),
                     )
             })
