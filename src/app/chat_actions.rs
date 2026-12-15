@@ -2130,6 +2130,20 @@ pub fn send_text_payload(
         let reply = s.reply_to.take();
         let is_group = s.threads.iter().any(|t| t.id == tid && t.group);
 
+        let (mentions_json, opt_mentions) = if is_group && text.contains('@') {
+            let members: &[api::GroupMember] = if s.group_info.id == tid {
+                &s.group_info.members
+            } else {
+                s.group_info_cache
+                    .get(&tid)
+                    .map(|g| g.members.as_slice())
+                    .unwrap_or(&[])
+            };
+            build_group_mentions(&text, members)
+        } else {
+            (None, Vec::new())
+        };
+
         let quote = reply.map(|m| {
             let from_uid = resolve_msg_owner_uid_for_protocol(s, &tid, is_group, &m)
                 .unwrap_or_else(|| "0".to_string());
@@ -2168,24 +2182,31 @@ pub fn send_text_payload(
         let text_props_str = rich_styles
             .as_ref()
             .map(|st| json!({ "styles": st, "ver": 0 }).to_string());
-        let opt_raw = match (quote.as_ref(), text_props_str.as_ref()) {
-            (Some(q), Some(tp)) => json!({
-                "action": "rtf",
-                "title": text,
-                "text": text,
-                "params": tp,
-                "quote": q
-            })
-            .to_string(),
-            (None, Some(tp)) => json!({
-                "action": "rtf",
-                "title": text,
-                "text": text,
-                "params": tp
-            })
-            .to_string(),
-            (Some(q), None) => json!({ "text": text, "quote": q }).to_string(),
-            (None, None) => String::new(),
+        let opt_raw = {
+            let mut base = match (quote.as_ref(), text_props_str.as_ref()) {
+                (Some(q), Some(tp)) => Some(json!({
+                    "action": "rtf",
+                    "title": text,
+                    "text": text,
+                    "params": tp,
+                    "quote": q
+                })),
+                (None, Some(tp)) => Some(json!({
+                    "action": "rtf",
+                    "title": text,
+                    "text": text,
+                    "params": tp
+                })),
+                (Some(q), None) => Some(json!({ "text": text, "quote": q })),
+                (None, None) => None,
+            };
+            if let Some(m) = mentions_json.as_ref() {
+                let obj = base.get_or_insert_with(|| json!({ "text": text }));
+                if let Some(map) = obj.as_object_mut() {
+                    map.insert("mentions".to_string(), m.clone());
+                }
+            }
+            base.map(|v| v.to_string()).unwrap_or_default()
         };
         let opt_rtf = if opt_raw.is_empty() {
             None
@@ -2211,6 +2232,7 @@ pub fn send_text_payload(
             kind: "webchat".into(),
             raw: opt_raw,
             quote: opt_quote_meta,
+            mentions: opt_mentions,
             rtf: opt_rtf,
             pending: true,
             ..Default::default()
@@ -2222,10 +2244,19 @@ pub fn send_text_payload(
         sync_thread_preview_in_store(s, &tid, &text, ts);
         cx.notify();
 
-        Some((s.session_gen, tid, text, quote, rich_styles, pending_id))
+        Some((
+            s.session_gen,
+            tid,
+            text,
+            quote,
+            mentions_json,
+            rich_styles,
+            pending_id,
+        ))
     });
 
-    let Some((sess_gen, tid, text, quote, rich_styles, pending_id)) = prepared else {
+    let Some((sess_gen, tid, text, quote, mentions_json, rich_styles, pending_id)) = prepared
+    else {
         return;
     };
 
@@ -2238,27 +2269,29 @@ pub fn send_text_payload(
         let tid_bg = tid.clone();
         let text_bg = text.clone();
         let (sent_res, quote_fallback_used) = spawn_bg(async move {
-            if let Some(styles) = rich_styles {
-                match api::send_text_styled(&tid_bg, &text_bg, quote.clone(), Some(styles)).await {
-                    Ok(ids) => (Ok(ids), false),
-                    Err(_) if quote.is_some() => (
-                        api::send_text_styled(&tid_bg, &text_bg, None, None).await,
-                        true,
-                    ),
-                    Err(e) => (Err(e), false),
+            match api::send_text_full(
+                &tid_bg,
+                &text_bg,
+                quote.clone(),
+                mentions_json.clone(),
+                rich_styles.clone(),
+            )
+            .await
+            {
+                Ok(ids) => (Ok(ids), false),
+                Err(_) if quote.is_some() => {
+                    let r = api::send_text_full(
+                        &tid_bg,
+                        &text_bg,
+                        None,
+                        mentions_json.clone(),
+                        rich_styles.clone(),
+                    )
+                    .await;
+                    let fb = r.is_ok();
+                    (r, fb)
                 }
-            } else {
-                match quote {
-                    Some(q) => match api::send_text_quote(&tid_bg, &text_bg, q).await {
-                        Ok(ids) => (Ok(ids), false),
-                        Err(_) => {
-                            let r = api::send_text(&tid_bg, &text_bg).await;
-                            let fb = r.is_ok();
-                            (r, fb)
-                        }
-                    },
-                    None => (api::send_text(&tid_bg, &text_bg).await, false),
-                }
+                Err(e) => (Err(e), false),
             }
         })
         .await
@@ -5645,5 +5678,214 @@ pub fn open_media_lightbox(store: Entity<AppStore>, clicked: LightboxItem, cx: &
             });
         })
         .detach();
+    }
+}
+
+/// Kiểm tra ranh giới phải hợp lệ của `@mention`: hết chuỗi, khoảng trắng, hoặc dấu câu
+/// (không cắt ngang vào giữa một từ/tên dài hơn, vd `@An` không khớp nhầm `@Anh`).
+fn is_mention_right_boundary(rest: &str) -> bool {
+    match rest.chars().next() {
+        None => true,
+        Some(c) => !c.is_alphanumeric() && c != '_',
+    }
+}
+
+/// Khớp tiền tố tên thành viên (ưu tiên khớp chính xác, fallback không phân biệt hoa/thường)
+/// và trả độ dài byte thực tế trong `rest` nếu khớp trọn vẹn ở ranh giới từ.
+fn match_member_name_prefix(rest: &str, name: &str) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
+    if rest.starts_with(name) && is_mention_right_boundary(&rest[name.len()..]) {
+        return Some(name.len());
+    }
+    let mut r_iter = rest.char_indices();
+    let mut matched_end = 0usize;
+    for nc in name.chars() {
+        let Some((idx, rc)) = r_iter.next() else {
+            return None;
+        };
+        if rc != nc && rc.to_lowercase().ne(nc.to_lowercase()) {
+            return None;
+        }
+        matched_end = idx + rc.len_utf8();
+    }
+    if is_mention_right_boundary(&rest[matched_end..]) {
+        Some(matched_end)
+    } else {
+        None
+    }
+}
+
+/// Quét nội dung tin nhắn nhóm để tạo mảng `mentionInfo` chuẩn Zalo PC
+/// (`[{"pos": utf16_pos, "len": utf16_len, "uid": "...", "type": 0|1}]`)
+/// kèm danh sách `MentionSpan` cho tin optimistic.
+pub(crate) fn build_group_mentions(
+    text: &str,
+    members: &[api::GroupMember],
+) -> (Option<Value>, Vec<api::MentionSpan>) {
+    if !text.contains('@') {
+        return (None, Vec::new());
+    }
+
+    // Sắp xếp tên dài trước để `@Nguyễn Văn A` luôn ưu tiên hơn `@Nguyễn Văn`.
+    let mut sorted: Vec<(&str, &str)> = members
+        .iter()
+        .filter(|m| !m.uid.trim().is_empty() && !m.name.trim().is_empty())
+        .map(|m| (m.uid.trim(), m.name.trim()))
+        .collect();
+    sorted.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+
+    let mut json_entries: Vec<Value> = Vec::new();
+    let mut spans: Vec<api::MentionSpan> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] != b'@' {
+            if let Some(ch) = text[i..].chars().next() {
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        // Bỏ qua `@` nằm giữa từ (vd `email@domain.com`).
+        let left_ok = i == 0
+            || text[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_alphanumeric() && c != '_');
+        if !left_ok {
+            i += 1;
+            continue;
+        }
+
+        let after_at = &text[i + 1..];
+
+        // 1) Hỗ trợ `@All` (nhắc tất cả thành viên nhóm: `uid: "-1", type: 1`).
+        if let Some(all_len) = match_member_name_prefix(after_at, "All") {
+            let end = i + 1 + all_len;
+            let pos = text[..i].encode_utf16().count();
+            let len = text[i..end].encode_utf16().count();
+            json_entries.push(json!({
+                "pos": pos,
+                "len": len,
+                "uid": "-1",
+                "type": 1,
+            }));
+            spans.push(api::MentionSpan {
+                uid: "-1".to_string(),
+                pos,
+                len,
+            });
+            i = end;
+            continue;
+        }
+
+        // 2) Khớp thành viên nhóm theo tên dài nhất.
+        let mut matched: Option<(&str, usize)> = None;
+        for &(uid, name) in &sorted {
+            if let Some(mlen) = match_member_name_prefix(after_at, name) {
+                matched = Some((uid, mlen));
+                break;
+            }
+        }
+        if let Some((uid, mlen)) = matched {
+            let end = i + 1 + mlen;
+            let pos = text[..i].encode_utf16().count();
+            let len = text[i..end].encode_utf16().count();
+            json_entries.push(json!({
+                "pos": pos,
+                "len": len,
+                "uid": uid,
+                "type": 0,
+            }));
+            spans.push(api::MentionSpan {
+                uid: uid.to_string(),
+                pos,
+                len,
+            });
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+
+    if json_entries.is_empty() {
+        (None, Vec::new())
+    } else {
+        (Some(Value::Array(json_entries)), spans)
+    }
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::*;
+
+    fn mk_member(uid: &str, name: &str) -> api::GroupMember {
+        api::GroupMember {
+            uid: uid.to_string(),
+            global: String::new(),
+            name: name.to_string(),
+            avatar: String::new(),
+            admin: false,
+        }
+    }
+
+    #[test]
+    fn build_group_mentions_computes_utf16_offsets_and_longest_match() {
+        let members = vec![
+            mk_member("101", "Nguyễn"),
+            mk_member("102", "Nguyễn Chung"),
+            mk_member("103", "An"),
+        ];
+        // "Chào " = 5 UTF-16 units; "@Nguyễn Chung" = 13 UTF-16 units; " và " = 4; "@All" = 4
+        let text = "Chào @Nguyễn Chung và @All nhé!";
+        let (val, spans) = build_group_mentions(text, &members);
+        let arr = val.expect("should build mentions array");
+        assert_eq!(
+            arr,
+            json!([
+                { "pos": 5, "len": 13, "uid": "102", "type": 0 },
+                { "pos": 22, "len": 4, "uid": "-1", "type": 1 }
+            ])
+        );
+        assert_eq!(
+            spans,
+            vec![
+                api::MentionSpan {
+                    uid: "102".into(),
+                    pos: 5,
+                    len: 13
+                },
+                api::MentionSpan {
+                    uid: "-1".into(),
+                    pos: 22,
+                    len: 4
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn build_group_mentions_skips_emails_and_partial_names() {
+        let members = vec![mk_member("103", "An")];
+        let (val, spans) = build_group_mentions("mail user@An.com và @Anh không khớp", &members);
+        assert!(val.is_none());
+        assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn build_group_mentions_handles_surrogate_pair_emoji_before_mention() {
+        let members = vec![mk_member("200", "Minh")];
+        // "😀 " = 2 UTF-16 units (surrogate pair) + 1 space = 3 UTF-16 units
+        let text = "😀 @Minh ơi";
+        let (val, _) = build_group_mentions(text, &members);
+        assert_eq!(
+            val,
+            Some(json!([{ "pos": 3, "len": 5, "uid": "200", "type": 0 }]))
+        );
     }
 }

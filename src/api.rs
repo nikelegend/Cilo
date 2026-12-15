@@ -2757,8 +2757,19 @@ pub async fn send_text_styled(
     quote: Option<Value>,
     styles: Option<Value>,
 ) -> Result<(String, String), String> {
+    send_text_full(tid, text, quote, None, styles).await
+}
+
+/// Gửi tin nhắn văn bản đầy đủ (hỗ trợ đồng thời `quote`, `mentions` nhóm chuẩn Zalo PC, và `styles` RTF).
+pub async fn send_text_full(
+    tid: &str,
+    text: &str,
+    quote: Option<Value>,
+    mentions: Option<Value>,
+    styles: Option<Value>,
+) -> Result<(String, String), String> {
     let v = core()
-        .send_text_with_styles(tid, text, quote, None, styles)
+        .send_text_with_styles(tid, text, quote, mentions, styles)
         .await?;
     invalidate_thread_msg_cache(tid);
     Ok(sent_ids(&v))

@@ -673,12 +673,13 @@ impl ComposerView {
                     let is_composing = input.read(cx).is_composing();
                     let mut val = input.read(cx).value().to_string();
 
-                    let (fmt_open_now, prev_len, prev_has_text) = {
+                    let (fmt_open_now, prev_len, prev_has_text, prev_has_at) = {
                         let s = store_in.read(cx);
                         (
                             s.composer_fmt_open,
                             s.draft.len(),
                             !s.draft.trim().is_empty(),
+                            s.draft.contains('@'),
                         )
                     };
 
@@ -755,9 +756,15 @@ impl ComposerView {
                     let stickers_changed = had_stickers != !this.suggested_stickers.is_empty();
 
                     // Chỉ re-render ComposerView khi trạng thái UI bên ngoài Textarea thực sự đổi
-                    // (nút Gửi bật/tắt, gợi ý emoji/sticker đổi, hoặc đang dùng Rich Text).
+                    // (nút Gửi bật/tắt, gợi ý @mention/emoji/sticker đổi, hoặc đang dùng Rich Text).
                     // Bản thân Textarea đã tự vẽ lại trực tiếp — tránh nghẽn main thread làm lệch nhịp EVKey!
-                    if prev_has_text != has_text || emo_changed || stickers_changed || has_fmt {
+                    let mention_active = prev_has_at || val.contains('@');
+                    if prev_has_text != has_text
+                        || mention_active
+                        || emo_changed
+                        || stickers_changed
+                        || has_fmt
+                    {
                         cx.notify();
                     }
                 }
@@ -2248,13 +2255,24 @@ impl Render for ComposerView {
         let mention_ctx: Option<(usize, Vec<api::GroupMember>)> = if is_group {
             trailing_mention_query(&draft).and_then(|(at, q)| {
                 let ql = q.to_lowercase();
-                let list: Vec<api::GroupMember> = group_members
-                    .iter()
-                    .filter(|m| !m.name.is_empty())
-                    .filter(|m| ql.is_empty() || m.name.to_lowercase().contains(&ql))
-                    .take(6)
-                    .cloned()
-                    .collect();
+                let mut list: Vec<api::GroupMember> = Vec::new();
+                if ql.is_empty() || "all".starts_with(&ql) {
+                    list.push(api::GroupMember {
+                        uid: "-1".into(),
+                        global: String::new(),
+                        name: "All".into(),
+                        avatar: String::new(),
+                        admin: false,
+                    });
+                }
+                list.extend(
+                    group_members
+                        .iter()
+                        .filter(|m| !m.name.is_empty())
+                        .filter(|m| ql.is_empty() || m.name.to_lowercase().contains(&ql))
+                        .take(6)
+                        .cloned(),
+                );
                 if list.is_empty() {
                     None
                 } else {

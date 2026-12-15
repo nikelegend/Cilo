@@ -612,17 +612,24 @@ impl Platform for WindowsPlatform {
         on_finish_launching();
 
         let mut msg = MSG::default();
+        let drain_char_msgs = || {
+            let mut char_msg = MSG::default();
+            while unsafe {
+                PeekMessageW(&mut char_msg, None, WM_CHAR, WM_UNICHAR, PM_REMOVE).as_bool()
+            } {
+                unsafe { DispatchMessageW(&char_msg) };
+            }
+        };
         unsafe {
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                // Drain any pending WM_CHAR..=WM_UNICHAR before handling VK_BACK/accelerators
+                // and immediately after TranslateMessage to preserve strict FIFO ordering for
+                // Vietnamese IMEs (EVKey / UniKey SendInput VK_BACK + VK_PACKET bursts).
+                drain_char_msgs();
                 if !self.inner.translate_accelerator(&msg) {
                     _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
-                    // Flush translated WM_CHAR..=WM_UNICHAR immediately to preserve strict FIFO
-                    // ordering for Vietnamese IMEs (EVKey / UniKey SendInput VK_BACK + VK_PACKET).
-                    let mut char_msg = MSG::default();
-                    while PeekMessageW(&mut char_msg, None, WM_CHAR, WM_UNICHAR, PM_REMOVE).as_bool() {
-                        DispatchMessageW(&char_msg);
-                    }
+                    drain_char_msgs();
                 }
             }
         }

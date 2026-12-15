@@ -43,8 +43,11 @@
   - Dedicated **Sync (`rail-btn-sync`)** button on the left navigation rail above Settings (with live green dot & percentage tooltip while syncing) and a **Đồng bộ** shortcut in Settings → Chung → Tải xuống & lưu trữ so users can reopen the sync popup anytime.
 - **Windows Vietnamese IME / EVKey Input Hardening (`src/ui/composer.rs`, `crates/gpui-pre-windows-patch`):**
   - Guards instant emoticon conversion (`convert_instant_shortcode`) so it only runs when typing forward (`val.len() > prev_len`) after a whitespace delimiter (never during fast Backspace or mid-syllable EVKey `SendInput` bursts).
-  - Skips `sync_editor_decorations` and redundant `ComposerView::cx.notify()` on plain-text keystrokes.
-  - Patches `gpui-pre-windows` via `[patch.crates-io]` (`crates/gpui-pre-windows-patch/src/platform.rs`) to immediately flush `WM_CHAR..=WM_UNICHAR` after `TranslateMessage` in both the `GetMessageW` loop and `run_foreground_task`'s `PM_QS_INPUT` drain loop, guaranteeing strict FIFO ordering between EVKey/UniKey `VK_BACK` and Unicode `WM_CHAR` events.
+  - Skips `sync_editor_decorations` and redundant `ComposerView::cx.notify()` on plain-text keystrokes (while preserving live `@mention` popup updates whenever `@` is present).
+  - Patches `gpui-pre-windows` via `[patch.crates-io]` (`crates/gpui-pre-windows-patch/src/platform.rs`) to drain `WM_CHAR..=WM_UNICHAR` both **before** `translate_accelerator` and **immediately after** `TranslateMessage` in both the `GetMessageW` loop and `run_foreground_task`'s `PM_QS_INPUT` drain loop, guaranteeing strict FIFO ordering between EVKey/UniKey `VK_BACK` and Unicode `WM_CHAR` events.
+- **Group `@mention` Sending (`src/app/chat_actions.rs`, `src/api.rs`, `src/ui/composer.rs`):**
+  - Resolves `@Name` (longest-name-first, word-boundary safe) and `@All` (`uid: "-1", type: 1`) against the active group's member list into Zalo PC's UTF-16 `mentionInfo` JSON array (`[{pos, len, uid, type}]`) and passes it through `api::send_text_full` → `AppCore::send_text_with_styles` → `/api/group/mention` (or `/api/group/quote` with `mentionInfo`), so tagged members receive real Zalo notifications and highlight properly on Zalo Mobile/PC.
+  - Also adds `@All` suggestion to the group `@mention` popup in `src/ui/composer.rs`.
 
 ## Release CI & QR Login Flow
 - **QR Login (`crates/zalo-core/src/qr.rs`, `crates/zalo-core/src/webqr.rs`, `crates/zalo-app/src/session.rs`):**
