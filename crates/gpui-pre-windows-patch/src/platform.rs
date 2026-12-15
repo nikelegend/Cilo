@@ -615,21 +615,40 @@ impl Platform for WindowsPlatform {
         let drain_char_msgs = || {
             let mut char_msg = MSG::default();
             while unsafe {
-                PeekMessageW(&mut char_msg, None, WM_CHAR, WM_UNICHAR, PM_REMOVE).as_bool()
+                PeekMessageW(
+                    &mut char_msg,
+                    None,
+                    WM_CHAR,
+                    WM_UNICHAR,
+                    PM_REMOVE | PM_QS_POSTMESSAGE,
+                )
+                .as_bool()
             } {
                 unsafe { DispatchMessageW(&char_msg) };
             }
         };
         unsafe {
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                // Drain any pending WM_CHAR..=WM_UNICHAR before handling VK_BACK/accelerators
-                // and immediately after TranslateMessage to preserve strict FIFO ordering for
-                // Vietnamese IMEs (EVKey / UniKey SendInput VK_BACK + VK_PACKET bursts).
-                drain_char_msgs();
-                if !self.inner.translate_accelerator(&msg) {
+                // CRITICAL for Windows SendInput(KEYEVENTF_UNICODE) / VK_PACKET (EVKey / UniKey):
+                // win32k stores the injected UTF-16 code unit in a single per-thread slot
+                // (`pti->wchInjected`). Calling PeekMessageW before TranslateMessage can scan
+                // the next VK_PACKET and overwrite `wchInjected`, causing consecutive VK_PACKET
+                // events (e.g. 'i' + U+0300) to both translate to the second char!
+                // Therefore, for VK_PACKET we MUST call TranslateMessage immediately without any
+                // intervening PeekMessageW, and always scope char draining to PM_QS_POSTMESSAGE.
+                let is_vk_packet = (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
+                    && VIRTUAL_KEY(msg.wParam.loword()) == VK_PACKET;
+                if is_vk_packet {
                     _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                     drain_char_msgs();
+                } else {
+                    drain_char_msgs();
+                    if !self.inner.translate_accelerator(&msg) {
+                        _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                        drain_char_msgs();
+                    }
                 }
             }
         }
@@ -1359,18 +1378,33 @@ impl WindowsPlatformInner {
                     let drain_char_msgs = || {
                         let mut char_msg = MSG::default();
                         while unsafe {
-                            PeekMessageW(&mut char_msg, None, WM_CHAR, WM_UNICHAR, PM_REMOVE)
-                                .as_bool()
+                            PeekMessageW(
+                                &mut char_msg,
+                                None,
+                                WM_CHAR,
+                                WM_UNICHAR,
+                                PM_REMOVE | PM_QS_POSTMESSAGE,
+                            )
+                            .as_bool()
                         } {
                             unsafe { DispatchMessageW(&char_msg) };
                         }
                     };
-                    let process_message = |msg: &_| {
-                        drain_char_msgs();
-                        if !self.translate_accelerator(msg) {
+                    let process_message = |msg: &MSG| {
+                        let is_vk_packet = (msg.message == WM_KEYDOWN
+                            || msg.message == WM_SYSKEYDOWN)
+                            && VIRTUAL_KEY(msg.wParam.loword()) == VK_PACKET;
+                        if is_vk_packet {
                             _ = unsafe { TranslateMessage(msg) };
                             unsafe { DispatchMessageW(msg) };
                             drain_char_msgs();
+                        } else {
+                            drain_char_msgs();
+                            if !self.translate_accelerator(msg) {
+                                _ = unsafe { TranslateMessage(msg) };
+                                unsafe { DispatchMessageW(msg) };
+                                drain_char_msgs();
+                            }
                         }
                     };
                     let peek_msg = |msg: &mut _, msg_kind| unsafe {
