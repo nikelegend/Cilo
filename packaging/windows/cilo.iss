@@ -3,7 +3,7 @@
 ; seamlessly without Administrator elevation prompts.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.3"
+  #define MyAppVersion "1.1.4"
 #endif
 
 [Setup]
@@ -42,6 +42,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\..\target\release\cilo.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\cilo.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\cilo.png"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\cilo-windows-x64\bin\ffmpeg.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "..\..\dist\cilo-windows-x64\bin\ffprobe.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "..\..\dist\cilo-windows-x64\bin\FFMPEG-LICENSE.txt"; DestDir: "{app}\bin"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
 Name: "{autoprograms}\Cilo"; Filename: "{app}\cilo.exe"; IconFilename: "{app}\cilo.ico"

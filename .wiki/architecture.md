@@ -53,3 +53,4 @@
   - Clears stale cookies before `request_qr`, sanitizes hostname, strips `Max-Age<=0`/`Expires=1970` cookies in `absorb_cookies`, omits empty `cookie:` header on `poll_scan`, treats `error_code: 18012` (`"Invalid status"` on `pc-status` right after scan) as `Waiting` instead of `Expired`, handles iOS `classify_scan_response` + `classify_confirm_response`, and logs QR state transitions to `app.log`.
 - **Release CI (`.github/workflows/release.yml`):**
   - Builds 4 targets on `v*` tag push (public repo = unlimited GitHub Actions minutes): `linux-deb-appimage`, `linux-rpm`, `windows` (x64), and `macos-arm64` (Apple Silicon). macOS Intel (`x64`) remains removed.
+  - Bundles pinned `ffmpeg` + `ffprobe` binaries directly into Windows (`bin/ffmpeg.exe`, `bin/ffprobe.exe` in both `Cilo-Setup-x64.exe` and `.zip`, SHA-256 verified) and macOS (`Cilo.app/Contents/MacOS/bin/`) so video playback works out of the box without installing system FFmpeg.

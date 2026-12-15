@@ -166,15 +166,48 @@ jobs:
         run: |
           cargo test --release --bin cilo -- --skip live
           cargo test --release -p zalo-media --lib
+      - name: Fetch pinned FFmpeg essentials for Windows (ffmpeg.exe + ffprobe.exe)
+        shell: pwsh
+        run: |
+          $ffmpegUrl = "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip"
+          $expectedSha256 = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+          $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg-win64-essentials.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-win64-extract"
+
+          Invoke-WebRequest -Uri $ffmpegUrl -OutFile $zipPath -UseBasicParsing
+          $actualSha256 = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "FFmpeg SHA-256 mismatch! expected=$expectedSha256 actual=$actualSha256"
+          }
+
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+          $ffmpegExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobeExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          $ffmpegLic = Get-ChildItem -Path $extractDir -Recurse -Filter "LICENSE" | Select-Object -First 1
+          if (-not $ffmpegExe -or -not $ffprobeExe) {
+            throw "ffmpeg.exe or ffprobe.exe not found inside FFmpeg archive"
+          }
+
+          New-Item -ItemType Directory -Force -Path dist/cilo-windows-x64/bin | Out-Null
+          Copy-Item $ffmpegExe.FullName dist/cilo-windows-x64/bin/ffmpeg.exe -Force
+          Copy-Item $ffprobeExe.FullName dist/cilo-windows-x64/bin/ffprobe.exe -Force
+          if ($ffmpegLic) {
+            Copy-Item $ffmpegLic.FullName dist/cilo-windows-x64/bin/FFMPEG-LICENSE.txt -Force
+          }
       - name: Package Windows Installer (Cilo-Setup-x64.exe) & Portable (.zip)
         shell: pwsh
         run: |
           $versionLine = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
           $version = $versionLine.Matches[0].Groups[1].Value
-          New-Item -ItemType Directory -Force -Path dist/cilo-windows-x64 | Out-Null
-          Copy-Item target/release/cilo.exe dist/cilo-windows-x64/cilo.exe
-          Copy-Item assets/cilo.ico dist/cilo-windows-x64/cilo.ico
-          Copy-Item assets/cilo.png dist/cilo-windows-x64/cilo.png
+          New-Item -ItemType Directory -Force -Path dist/cilo-windows-x64/bin | Out-Null
+          if (-not (Test-Path "dist/cilo-windows-x64/bin/ffmpeg.exe") -or -not (Test-Path "dist/cilo-windows-x64/bin/ffprobe.exe")) {
+            throw "Bundled Windows bin/ffmpeg.exe or bin/ffprobe.exe is missing"
+          }
+          Copy-Item target/release/cilo.exe dist/cilo-windows-x64/cilo.exe -Force
+          Copy-Item assets/cilo.ico dist/cilo-windows-x64/cilo.ico -Force
+          Copy-Item assets/cilo.png dist/cilo-windows-x64/cilo.png -Force
           Compress-Archive -Path dist/cilo-windows-x64/* -DestinationPath dist/cilo-windows-x64.zip -Force
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" "packaging\windows\cilo.iss"
       - uses: actions/upload-artifact@v4
@@ -231,6 +264,15 @@ jobs:
             install_name_tool -id "@executable_path/../Frameworks/$OPUS_NAME" "dist/Cilo.app/Contents/Frameworks/$OPUS_NAME"
             install_name_tool -change "$OPUS_DYLIB" "@executable_path/../Frameworks/$OPUS_NAME" "$BIN"
           fi
+
+          # Bundle static ffmpeg + ffprobe inside Cilo.app/Contents/MacOS/bin/ for video playback
+          mkdir -p dist/Cilo.app/Contents/MacOS/bin
+          for tool in ffmpeg ffprobe; do
+            curl -fsSL --retry 3 "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/${tool}.zip" -o "$RUNNER_TEMP/${tool}-macos-arm64.zip"
+            unzip -o "$RUNNER_TEMP/${tool}-macos-arm64.zip" "$tool" -d dist/Cilo.app/Contents/MacOS/bin
+            chmod 755 "dist/Cilo.app/Contents/MacOS/bin/$tool"
+            "dist/Cilo.app/Contents/MacOS/bin/$tool" -version | head -n 1
+          done
 
           cat > dist/Cilo.app/Contents/Info.plist <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
