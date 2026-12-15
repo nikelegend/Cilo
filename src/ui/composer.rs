@@ -139,10 +139,46 @@ pub fn trailing_shortcode_query(draft: &str) -> Option<(usize, &str)> {
     Some((colon, after))
 }
 
-/// Gấp chữ tiếng Việt có dấu về ASCII thường để khớp linh hoạt cả gõ có dấu lẫn không dấu.
+/// Nhận diện ký tự dấu kết hợp Unicode (Combining Diacritical Marks — NFD / Unicode tổ hợp,
+/// vd dấu huyền `U+0300`, sắc `U+0301`, hỏi `U+0309`, ngã `U+0303`, nặng `U+0323`, râu ơ/ư `U+031B`…).
+#[inline]
+fn is_combining_diacritical_mark(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
+}
+
+/// Khi con trỏ đang đứng ngay sau 1 dấu kết hợp (Unicode tổ hợp / NFD), trả về khoảng UTF-16
+/// của duy nhất dấu kết hợp đó để `Backspace` chỉ xoá 1 code point (giống Chromium/Notepad/VS Code),
+/// thay vì xoá cả grapheme cluster làm EVKey/UniKey chế độ Unicode tổ hợp đếm dư Backspace và ăn mất chữ trước đó.
+fn combining_mark_backspace_utf16_range(
+    text: &str,
+    cursor_byte: usize,
+) -> Option<std::ops::Range<usize>> {
+    if cursor_byte == 0 || cursor_byte > text.len() || !text.is_char_boundary(cursor_byte) {
+        return None;
+    }
+    let ch = text[..cursor_byte].chars().next_back()?;
+    if !is_combining_diacritical_mark(ch) {
+        return None;
+    }
+    let end_utf16 = text[..cursor_byte].encode_utf16().count();
+    let start_utf16 = end_utf16.checked_sub(ch.len_utf16())?;
+    Some(start_utf16..end_utf16)
+}
+
+/// Gấp chữ tiếng Việt có dấu (cả NFC dựng sẵn lẫn NFD tổ hợp) về ASCII thường để khớp linh hoạt.
 fn fold_vi_ascii(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars().flat_map(|c| c.to_lowercase()) {
+        if is_combining_diacritical_mark(ch) {
+            continue;
+        }
         let mapped = match ch {
             'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ'
             | 'ặ' | 'ẳ' | 'ẵ' => 'a',
@@ -1057,6 +1093,27 @@ impl ComposerView {
         let mods = &ev.keystroke.modifiers;
         let ctrl = mods.control || mods.platform;
         let key = ev.keystroke.key.as_str();
+
+        if key.eq_ignore_ascii_case("backspace") && !ctrl && !mods.alt {
+            let delete_utf16 = {
+                let inp = self.draft_input.read(cx);
+                let sel = inp.selected_range();
+                if sel.start == sel.end && sel.start > 0 && !inp.is_composing() {
+                    let full = inp.value();
+                    combining_mark_backspace_utf16_range(&full, sel.start)
+                } else {
+                    None
+                }
+            };
+            if let Some(range_utf16) = delete_utf16 {
+                use gpui::EntityInputHandler as _;
+                self.draft_input.update(cx, |inp, cx| {
+                    inp.replace_text_in_range(Some(range_utf16), "", window, cx);
+                });
+                cx.stop_propagation();
+                return;
+            }
+        }
 
         if key.eq_ignore_ascii_case("escape") {
             let picker_open = self.store.read(cx).sticker_open;
@@ -2255,8 +2312,9 @@ impl Render for ComposerView {
         let mention_ctx: Option<(usize, Vec<api::GroupMember>)> = if is_group {
             trailing_mention_query(&draft).and_then(|(at, q)| {
                 let ql = q.to_lowercase();
+                let q_ascii = fold_vi_ascii(q);
                 let mut list: Vec<api::GroupMember> = Vec::new();
-                if ql.is_empty() || "all".starts_with(&ql) {
+                if ql.is_empty() || "all".starts_with(&q_ascii) {
                     list.push(api::GroupMember {
                         uid: "-1".into(),
                         global: String::new(),
@@ -2269,7 +2327,11 @@ impl Render for ComposerView {
                     group_members
                         .iter()
                         .filter(|m| !m.name.is_empty())
-                        .filter(|m| ql.is_empty() || m.name.to_lowercase().contains(&ql))
+                        .filter(|m| {
+                            ql.is_empty()
+                                || m.name.to_lowercase().contains(&ql)
+                                || (!q_ascii.is_empty() && fold_vi_ascii(&m.name).contains(&q_ascii))
+                        })
                         .take(6)
                         .cloned(),
                 );
@@ -2602,6 +2664,31 @@ mod tests {
         assert_eq!(trailing_mention_query("email@domain.com"), None);
         assert_eq!(trailing_mention_query("không có mention"), None);
         assert_eq!(trailing_mention_query("@a\nb"), None);
+    }
+
+    #[test]
+    fn combining_mark_backspace_deletes_single_nfd_mark_only() {
+        // EVKey Unicode tổ hợp: "@Ta\u{0300}" = ['@', 'T', 'a', U+0300] (4 UTF-16 units)
+        let nfd_ta = "@Ta\u{0300}";
+        assert_eq!(
+            combining_mark_backspace_utf16_range(nfd_ta, nfd_ta.len()),
+            Some(3..4)
+        );
+        // "Cho\u{031B}" = ['C', 'h', 'o', U+031B] (4 UTF-16 units)
+        let nfd_cho = "Cho\u{031B}";
+        assert_eq!(
+            combining_mark_backspace_utf16_range(nfd_cho, nfd_cho.len()),
+            Some(3..4)
+        );
+        // NFC dựng sẵn "@Tà" không có dấu kết hợp -> trả None để dùng Backspace mặc định
+        let nfc_ta = "@Tà";
+        assert_eq!(
+            combining_mark_backspace_utf16_range(nfc_ta, nfc_ta.len()),
+            None
+        );
+        // fold_vi_ascii bỏ dấu kết hợp NFD để khớp tên NFC trong popup @mention
+        assert_eq!(fold_vi_ascii("Ta\u{0300}i"), "tai");
+        assert_eq!(fold_vi_ascii("Tài"), "tai");
     }
 
     #[test]
