@@ -41,9 +41,10 @@
   - `dock_badge::flash_taskbar()` invokes `FlashWindowEx` (`FLASHW_TRAY | FLASHW_TIMERNOFG`, 3 flashes) on incoming messages/calls when the window is unfocused.
 - **Sync Modal Access (`src/ui/rail.rs`, `src/ui/settings.rs`):**
   - Dedicated **Sync (`rail-btn-sync`)** button on the left navigation rail above Settings (with live green dot & percentage tooltip while syncing) and a **Đồng bộ** shortcut in Settings → Chung → Tải xuống & lưu trữ so users can reopen the sync popup anytime.
-- **Windows Vietnamese IME / EVKey Input Hardening (`src/ui/composer.rs`):**
+- **Windows Vietnamese IME / EVKey Input Hardening (`src/ui/composer.rs`, `crates/gpui-pre-windows-patch`):**
   - Guards instant emoticon conversion (`convert_instant_shortcode`) so it only runs when typing forward (`val.len() > prev_len`) after a whitespace delimiter (never during fast Backspace or mid-syllable EVKey `SendInput` bursts).
-  - Skips `sync_editor_decorations` and redundant `ComposerView::cx.notify()` on plain-text keystrokes so main-thread latency stays well below `gpui-pre-windows`'s 10ms `PM_QS_INPUT` drain threshold.
+  - Skips `sync_editor_decorations` and redundant `ComposerView::cx.notify()` on plain-text keystrokes.
+  - Patches `gpui-pre-windows` via `[patch.crates-io]` (`crates/gpui-pre-windows-patch/src/platform.rs`) to immediately flush `WM_CHAR..=WM_UNICHAR` after `TranslateMessage` in both the `GetMessageW` loop and `run_foreground_task`'s `PM_QS_INPUT` drain loop, guaranteeing strict FIFO ordering between EVKey/UniKey `VK_BACK` and Unicode `WM_CHAR` events.
 
 ## Release CI & QR Login Flow
 - **QR Login (`crates/zalo-core/src/qr.rs`, `crates/zalo-core/src/webqr.rs`, `crates/zalo-app/src/session.rs`):**
