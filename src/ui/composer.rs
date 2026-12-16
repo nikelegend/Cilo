@@ -696,6 +696,42 @@ impl ComposerView {
         let mut subs = Vec::new();
         subs.push(cx.observe(&store, |_, _, cx| cx.notify()));
 
+        // Chặn `Backspace` TRƯỚC khi `gpui-base` chạy action `Backspace` (vốn xoá nguyên grapheme cluster):
+        // Với bộ gõ EVKey/UniKey chế độ Unicode tổ hợp (NFD), một chữ có dấu gồm chữ gốc + dấu kết hợp
+        // (vd `e` + `U+0309`), nên bộ gõ gửi 2 phím `VK_BACK`. Nếu xoá nguyên grapheme trong 1 phát,
+        // phím `VK_BACK` thứ 2 sẽ ăn mất chữ trước đó và dấu cách (vd `per` -> `er`, `Chời` -> `cời`).
+        let draft_for_bs = draft_input.clone();
+        subs.push(cx.intercept_keystrokes(move |ev, window, cx| {
+            let mods = &ev.keystroke.modifiers;
+            if !ev.keystroke.key.eq_ignore_ascii_case("backspace")
+                || mods.control
+                || mods.alt
+                || mods.platform
+            {
+                return;
+            }
+            if !draft_for_bs.focus_handle(cx).is_focused(window) {
+                return;
+            }
+            let delete_utf16 = {
+                let inp = draft_for_bs.read(cx);
+                let sel = inp.selected_range();
+                if sel.start == sel.end && sel.start > 0 && !inp.is_composing() {
+                    let full = inp.value();
+                    combining_mark_backspace_utf16_range(&full, sel.start)
+                } else {
+                    None
+                }
+            };
+            if let Some(range_utf16) = delete_utf16 {
+                use gpui::EntityInputHandler as _;
+                draft_for_bs.update(cx, |inp, cx| {
+                    inp.replace_text_in_range(Some(range_utf16), "", window, cx);
+                });
+                cx.stop_propagation();
+            }
+        }));
+
         // Lắng nghe sự kiện gõ & nhấn Enter từ Textarea native.
         let store_in = store.clone();
         subs.push(cx.subscribe_in(
@@ -1093,27 +1129,6 @@ impl ComposerView {
         let mods = &ev.keystroke.modifiers;
         let ctrl = mods.control || mods.platform;
         let key = ev.keystroke.key.as_str();
-
-        if key.eq_ignore_ascii_case("backspace") && !ctrl && !mods.alt {
-            let delete_utf16 = {
-                let inp = self.draft_input.read(cx);
-                let sel = inp.selected_range();
-                if sel.start == sel.end && sel.start > 0 && !inp.is_composing() {
-                    let full = inp.value();
-                    combining_mark_backspace_utf16_range(&full, sel.start)
-                } else {
-                    None
-                }
-            };
-            if let Some(range_utf16) = delete_utf16 {
-                use gpui::EntityInputHandler as _;
-                self.draft_input.update(cx, |inp, cx| {
-                    inp.replace_text_in_range(Some(range_utf16), "", window, cx);
-                });
-                cx.stop_propagation();
-                return;
-            }
-        }
 
         if key.eq_ignore_ascii_case("escape") {
             let picker_open = self.store.read(cx).sticker_open;
