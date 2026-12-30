@@ -1741,8 +1741,9 @@ impl SettingsModalView {
             let key_name = if sub == 0 { "ringtone" } else { "noti_sound" };
             let st_pick = self.store.clone();
 
+            let play_preview_key = preview_key.clone();
             let on_play = cx.listener(move |this, _, _, cx| {
-                this.toggle_sound_preview(preview_key.clone(), path.clone(), cx);
+                this.toggle_sound_preview(play_preview_key.clone(), path.clone(), cx);
             });
 
             let (row_bg, row_border) = if is_playing {
@@ -1801,6 +1802,71 @@ impl SettingsModalView {
                     .child(t(lang, "Chọn", "Select"))
                     .into_any_element()
             };
+
+            let is_custom = !item.file.is_empty() && !sound::is_bundled_sound(&item.file);
+            let del_file = item.file.clone();
+            let del_preview_key = preview_key.clone();
+            let del_is_selected = is_selected;
+            let del_key_name = key_name;
+            let st_del = self.store.clone();
+            let del_btn: Option<AnyElement> = is_custom.then(|| {
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "set-snd-del-{sub}-{idx}"
+                    ))))
+                    .size(px(26.0))
+                    .rounded_full()
+                    .bg(pal.surface2)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        s.bg(hexa(0xf05d67, if pal.is_dark { 0.22 } else { 0.14 }))
+                            .border_color(hexa(0xf05d67, 0.45))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if this.playing_file.as_deref() == Some(del_preview_key.as_str()) {
+                            sound::stop_preview();
+                            this.playing_file = None;
+                        }
+                        match sound::delete_custom_sound(&del_file) {
+                            Ok(()) => {
+                                if del_is_selected {
+                                    let fallback = if del_key_name == "ringtone" {
+                                        ""
+                                    } else {
+                                        sound::PLACEHOLDER_FILE
+                                    };
+                                    apply_shell_patch(
+                                        &st_del,
+                                        json!({ del_key_name: fallback }),
+                                        Some(window),
+                                        cx,
+                                    );
+                                }
+                                st_del.update(cx, |s, cx| {
+                                    let msg = t(
+                                        s.lang(),
+                                        "Đã xoá âm thanh tuỳ chỉnh",
+                                        "Custom sound deleted",
+                                    );
+                                    s.show_toast(msg, false, cx);
+                                });
+                                cx.notify();
+                            }
+                            Err(err) => {
+                                st_del.update(cx, |s, cx| s.show_toast(err, true, cx));
+                            }
+                        }
+                    }))
+                    .child(icon(IconKind::Trash, 12.0, pal.danger))
+                    .into_any_element()
+            });
 
             let mut row = div()
                 .w_full()
@@ -1878,6 +1944,10 @@ impl SettingsModalView {
                         .child(div().w(px(3.0)).h(px(10.0)).rounded(px(2.0)).bg(pal.accent2))
                         .child(div().w(px(3.0)).h(px(12.0)).rounded(px(2.0)).bg(pal.accent2)),
                 );
+            }
+
+            if let Some(db) = del_btn {
+                row = row.child(db);
             }
 
             list_col = list_col.child(row.child(right_el));
@@ -2014,6 +2084,105 @@ impl SettingsModalView {
                             )),
                     ),
             )
+            .child({
+                let is_ringtone = sub == 0;
+                let st_import = self.store.clone();
+                let key_name = if is_ringtone { "ringtone" } else { "noti_sound" };
+                let btn_label = if is_ringtone {
+                    t(
+                        lang,
+                        "Thêm nhạc chuông ngoài (.mp3, .wav, .ogg)",
+                        "Import custom ringtone (.mp3, .wav, .ogg)",
+                    )
+                } else {
+                    t(
+                        lang,
+                        "Thêm âm báo ngoài (.mp3, .wav, .ogg)",
+                        "Import custom alert sound (.mp3, .wav, .ogg)",
+                    )
+                };
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id(if is_ringtone {
+                                "set-snd-import-ring"
+                            } else {
+                                "set-snd-import-noti"
+                            })
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(px(9.0))
+                            .bg(pal.accent_soft)
+                            .border_1()
+                            .border_color(hexa(0x3f9bff, 0.38))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.accent_fg)
+                            .hover(move |s| s.bg(hexa(0x3f9bff, 0.22)))
+                            .on_click(cx.listener(move |_, _, _window, cx| {
+                                cx.stop_propagation();
+                                let st = st_import.clone();
+                                cx.spawn(async move |weak, cx| {
+                                    let picked = crate::app::spawn_bg(async move {
+                                        rfd::AsyncFileDialog::new()
+                                            .add_filter("Audio (.mp3, .wav, .ogg)", &["mp3", "wav", "ogg"])
+                                            .pick_file()
+                                            .await
+                                            .map(|h| h.path().to_path_buf())
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                    let Some(src_path) = picked else {
+                                        return;
+                                    };
+                                    let res = crate::app::spawn_bg(async move {
+                                        sound::import_custom_sound(&src_path, is_ringtone)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| Err(e.to_string()));
+                                    let _ = cx.update(|cx| {
+                                        match res {
+                                            Ok(saved_name) => {
+                                                let next = window_state::update_settings(
+                                                    &json!({ key_name: &saved_name }),
+                                                );
+                                                if is_ringtone {
+                                                    sound::sync_ringtone_setting(&saved_name);
+                                                }
+                                                st.update(cx, |s, cx| {
+                                                    s.shell_settings = next;
+                                                    let msg = if s.lang().is_en() {
+                                                        "Custom sound imported & selected"
+                                                    } else {
+                                                        "Đã thêm và chọn nhạc ngoài"
+                                                    };
+                                                    s.show_toast(msg, false, cx);
+                                                    cx.notify();
+                                                });
+                                            }
+                                            Err(err) => {
+                                                st.update(cx, |s, cx| s.show_toast(err, true, cx));
+                                            }
+                                        }
+                                        let _ = weak.update(cx, |_, cx| cx.notify());
+                                    });
+                                })
+                                .detach();
+                            }))
+                            .child(icon(IconKind::Plus, 13.5, pal.accent_fg))
+                            .child(btn_label),
+                    )
+            })
             .child(list_col)
             .into_any_element()
     }
@@ -2824,12 +2993,41 @@ impl SettingsModalView {
                 ),
                 cfg.autostart,
                 false,
-                !updates_enabled,
+                false,
                 pal,
                 move |v, window, cx| {
                     apply_shell_patch(&st_auto, json!({ "autostart": v }), Some(window), cx);
                 },
-            ));
+            ))
+            .child({
+                let st_prompt_sync = self.store.clone();
+                grouped_toggle_row(
+                    "set-sys-prompt-sync",
+                    IconKind::Sync,
+                    t(
+                        lang,
+                        "Hỏi đồng bộ tin nhắn mới khi khởi động",
+                        "Prompt to sync new messages on startup",
+                    ),
+                    t(
+                        lang,
+                        "Tự mở hộp thoại đồng bộ tin nhắn từ điện thoại mỗi khi mở lại máy tính",
+                        "Ask to sync missed phone messages whenever Cilo starts",
+                    ),
+                    cfg.prompt_sync_on_startup,
+                    false,
+                    !updates_enabled,
+                    pal,
+                    move |v, window, cx| {
+                        apply_shell_patch(
+                            &st_prompt_sync,
+                            json!({ "prompt_sync_on_startup": v }),
+                            Some(window),
+                            cx,
+                        );
+                    },
+                )
+            });
         if updates_enabled {
             system_group = system_group.child(grouped_toggle_row(
                 "set-sys-autocheck",

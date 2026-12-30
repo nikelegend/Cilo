@@ -177,6 +177,21 @@ pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
                     load_emoji(store.clone(), cx);
                     load_me(store.clone(), cx);
                     chat_actions::load_threads(store.clone(), cx);
+                    store.update(cx, |s, cx| {
+                        if s.shell_settings.prompt_sync_on_startup && !s.sync_progress.running {
+                            let lang = s.lang();
+                            s.sync_open = true;
+                            if s.sync_msg.is_empty() {
+                                s.sync_msg = i18n::t(
+                                    lang,
+                                    "Mở lại Cilo sau khi tắt máy — bấm \"Bắt đầu đồng bộ\" để kéo các tin nhắn mới từ điện thoại (hoặc Đóng nếu không cần).",
+                                    "Cilo just started — click \"Start sync\" to fetch new messages from your phone (or Close to skip).",
+                                )
+                                .into();
+                            }
+                            cx.notify();
+                        }
+                    });
                 }
             });
             // Bảo trì lưu trữ & tối ưu DB âm thầm 1 lần sau khi UI đã khởi động xong (3s).

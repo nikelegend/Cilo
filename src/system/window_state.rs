@@ -124,6 +124,8 @@ pub struct ShellSettings {
     pub hide_typing: bool,
     /// Cilo Studio · Riêng tư: chặn gửi tín hiệu "Đã nhận".
     pub hide_delivered: bool,
+    /// Tự mở hộp thoại hỏi đồng bộ tin nhắn mới từ điện thoại mỗi khi khởi động Cilo.
+    pub prompt_sync_on_startup: bool,
     /// Cilo Studio · Riêng tư: chặn gửi tín hiệu "Đã xem".
     pub hide_seen: bool,
     /// Cilo Studio · Phản hồi nhanh khi từ chối cuộc gọi đến.
@@ -161,12 +163,13 @@ impl Default for ShellSettings {
             notify_when_focused: false,
             minimize_to_tray: true,
             autostart: false,
-            auto_check_updates: false,
+            auto_check_updates: true,
             cap_60fps: false,
             sound: true,
             noti_sound: String::new(),
             ringtone: String::new(),
             hide_typing: false,
+            prompt_sync_on_startup: true,
             hide_delivered: false,
             hide_seen: false,
             quick_reply_enabled: true,
@@ -205,6 +208,7 @@ impl ShellSettings {
                 | "auto_check_updates"
                 | "cap_60fps"
                 | "sound"
+                | "prompt_sync_on_startup"
                 | "hide_typing"
                 | "hide_delivered"
                 | "hide_seen"
@@ -220,6 +224,7 @@ impl ShellSettings {
                         "auto_check_updates" => out.auto_check_updates = b,
                         "cap_60fps" => out.cap_60fps = b,
                         "sound" => out.sound = b,
+                        "prompt_sync_on_startup" => out.prompt_sync_on_startup = b,
                         "hide_typing" => out.hide_typing = b,
                         "hide_delivered" => out.hide_delivered = b,
                         "hide_seen" => out.hide_seen = b,
@@ -827,6 +832,7 @@ mod tests {
             noti_sound: "noti-pop.mp3".into(),
             ringtone: "ringtone-a.mp3".into(),
             hide_typing: true,
+            prompt_sync_on_startup: true,
             hide_delivered: false,
             hide_seen: true,
             quick_reply_enabled: true,

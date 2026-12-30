@@ -297,7 +297,7 @@ pub fn set_ringtone(file: &str) -> Result<(), String> {
         update_setup_key(&call_engine_config_dir(), "ringtone", None);
         return Ok(());
     }
-    if !is_safe_sound_name(file) || !file.ends_with(".mp3") {
+    if !is_safe_sound_name(file) {
         return Err("Tên file ringtone không hợp lệ".into());
     }
     let src = sounds_dir().join(file);
@@ -725,6 +725,117 @@ pub fn play_notification_sound() {
     }
 }
 
+/// Kiểm tra tệp âm thanh có thuộc bộ đi kèm sẵn của Cilo hay không (không cho xoá).
+pub fn is_bundled_sound(file: &str) -> bool {
+    file == PLACEHOLDER_FILE || BUNDLED_SOUNDS.iter().any(|(name, _)| *name == file)
+}
+
+/// Nhập một file âm thanh ngoài (`.mp3`, `.wav`, `.ogg`, tối đa 20 MB) vào `sounds_dir()`
+/// với tiền tố `ringtone-` (nhạc chuông) hoặc `noti-` (âm báo tin nhắn).
+/// Trả về tên file đích đã được chuẩn hoá an toàn.
+pub fn import_custom_sound(src: &Path, is_ringtone: bool) -> Result<String, String> {
+    import_custom_sound_into(src, &sounds_dir(), is_ringtone)
+}
+
+pub fn import_custom_sound_into(
+    src: &Path,
+    dest_dir: &Path,
+    is_ringtone: bool,
+) -> Result<String, String> {
+    const MAX_SOUND_BYTES: u64 = 20 * 1024 * 1024;
+    let meta = fs::metadata(src).map_err(|e| format!("Không đọc được tệp âm thanh: {e}"))?;
+    if !meta.is_file() {
+        return Err("Đường dẫn đã chọn không phải tệp tin hợp lệ".into());
+    }
+    if meta.len() == 0 {
+        return Err("Tệp âm thanh trống".into());
+    }
+    if meta.len() > MAX_SOUND_BYTES {
+        return Err("Tệp âm thanh vượt quá giới hạn 20 MB".into());
+    }
+
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "mp3" | "wav" | "ogg") {
+        return Err("Chỉ hỗ trợ tệp âm thanh .mp3, .wav hoặc .ogg".into());
+    }
+
+    let prefix = if is_ringtone { "ringtone-" } else { "noti-" };
+    let raw_stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("custom");
+    let mut clean_stem = String::with_capacity(raw_stem.len().min(80));
+    let mut prev_sep = false;
+    for ch in raw_stem.chars() {
+        if clean_stem.len() >= 80 {
+            break;
+        }
+        if ch.is_alphanumeric() {
+            clean_stem.push(ch);
+            prev_sep = false;
+        } else if matches!(ch, ' ' | '-' | '_') && !prev_sep && !clean_stem.is_empty() {
+            clean_stem.push('-');
+            prev_sep = true;
+        }
+    }
+    let clean_stem = clean_stem.trim_matches(['-', '_', ' ']);
+    let base_stem = if clean_stem.is_empty() {
+        "custom"
+    } else {
+        clean_stem
+    };
+
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("Không tạo được thư mục âm thanh: {e}"))?;
+
+    let mut candidate = format!("{prefix}{base_stem}.{ext}");
+    if is_bundled_sound(&candidate) || dest_dir.join(&candidate).exists() {
+        let mut idx = 2u32;
+        loop {
+            let next = format!("{prefix}{base_stem}-{idx}.{ext}");
+            if !is_bundled_sound(&next) && !dest_dir.join(&next).exists() {
+                candidate = next;
+                break;
+            }
+            idx += 1;
+            if idx > 999 {
+                return Err("Quá nhiều tệp âm thanh trùng tên".into());
+            }
+        }
+    }
+
+    if !is_safe_sound_name(&candidate) {
+        return Err("Không tạo được tên tệp âm thanh an toàn".into());
+    }
+
+    let dst = dest_dir.join(&candidate);
+    fs::copy(src, &dst).map_err(|e| format!("Không sao chép được tệp âm thanh: {e}"))?;
+    Ok(candidate)
+}
+
+/// Xoá một tệp âm thanh người dùng tự thêm (chặn tuyệt đối việc xoá âm thanh đi kèm sẵn).
+pub fn delete_custom_sound(file: &str) -> Result<(), String> {
+    delete_custom_sound_from(file, &sounds_dir())
+}
+
+pub fn delete_custom_sound_from(file: &str, dir: &Path) -> Result<(), String> {
+    if !is_safe_sound_name(file) {
+        return Err("Tên tệp âm thanh không hợp lệ".into());
+    }
+    if is_bundled_sound(file) {
+        return Err("Không thể xoá âm thanh mặc định của Cilo".into());
+    }
+    let path = dir.join(file);
+    if path.is_file() {
+        fs::remove_file(&path).map_err(|e| format!("Không xoá được tệp âm thanh: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Khởi tạo sounds dir: mkdir + giải nén bộ âm thanh Mixkit đi kèm + placeholder wav.
 pub fn prepare(dir: &Path) {
     if fs::create_dir_all(dir).is_err() {
@@ -996,5 +1107,38 @@ mod tests {
         assert!(which_in_dirs(vec![dir.clone()], "ffplay", true));
         assert!(!which_in_dirs(vec![dir.clone()], "ffplay", false));
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn import_and_delete_custom_sound_sanitizes_and_protects_bundled() {
+        let src_dir = temp_dir("import-src");
+        let dst_dir = temp_dir("import-dst");
+        let src = src_dir.join("Nhac Chuong! #1.MP3");
+        fs::write(&src, b"fake-mp3-data").unwrap();
+
+        let saved = import_custom_sound_into(&src, &dst_dir, true).unwrap();
+        assert_eq!(saved, "ringtone-Nhac-Chuong-1.mp3");
+        assert!(dst_dir.join(&saved).is_file());
+        assert!(!is_bundled_sound(&saved));
+
+        // Nhập lần 2 cùng tên không ghi đè file cũ
+        let saved2 = import_custom_sound_into(&src, &dst_dir, true).unwrap();
+        assert_eq!(saved2, "ringtone-Nhac-Chuong-1-2.mp3");
+
+        // Không cho phép xoá âm thanh đi kèm sẵn
+        assert!(is_bundled_sound("ringtone-marimba.mp3"));
+        assert!(delete_custom_sound_from("ringtone-marimba.mp3", &dst_dir).is_err());
+
+        // Xoá được âm thanh tuỳ chỉnh
+        delete_custom_sound_from(&saved, &dst_dir).unwrap();
+        assert!(!dst_dir.join(&saved).exists());
+
+        // Chặn đuôi lạ
+        let bad = src_dir.join("virus.exe");
+        fs::write(&bad, b"mz").unwrap();
+        assert!(import_custom_sound_into(&bad, &dst_dir, true).is_err());
+
+        fs::remove_dir_all(&src_dir).ok();
+        fs::remove_dir_all(&dst_dir).ok();
     }
 }

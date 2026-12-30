@@ -20,17 +20,15 @@
 - **Windows autostart:** `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Cilo` (default: off)
 - **Windows installer:** `packaging/windows/cilo.iss` (`AppId={{B80718AC-0E0C-404C-9B92-089F75B6F071}`)
 
-## Auto-Updater Policy (Disabled by Default)
-- All links and update endpoints to the upstream `todo-laterx/zalux-r` repository have been removed, and the old `origin` git remote was detached.
-- `src/system/updater.rs` is **opt-in at compile time only**: updates are completely disabled unless **both** compile-time env vars are provided:
+## Auto-Updater Policy (Ed25519 + SHA-256 Verified)
+- All links and update endpoints to the upstream `todo-laterx/zalux-r` repository have been removed.
+- `src/system/updater.rs` is **opt-in at compile time only**: updates are enabled whenever **both** compile-time env vars are provided (automatically wired in `.github/workflows/release.yml` via `CILO_GITHUB_REPO` + `secrets.UPDATER_PUBLIC_KEY` and signed via `secrets.UPDATER_SIGNING_KEY`):
   - `CILO_GITHUB_REPO` (`owner/repo`, validated slug)
   - `CILO_UPDATER_PUBKEY` (Ed25519 public key in Base64)
-- When either is missing (all default local builds):
-  - `updater::updates_enabled()` returns `false`.
-  - No background check or HTTP request to GitHub is ever made.
-  - `auto_check_updates` defaults to `false` in `src/system/window_state.rs`.
-  - Update buttons, auto-check toggle, and GitHub footer links are hidden in Settings (`src/ui/settings.rs`).
-- When both are set (e.g. in `.github/workflows/release.yml` on your own repo), both SHA-256 and Ed25519 signature verification are strictly mandatory.
+- When either is missing (local unsigned builds): `updater::updates_enabled()` returns `false` and no network requests are ever made.
+- When both are set (CI release builds):
+  - `auto_check_updates` defaults to `true` in `src/system/window_state.rs`.
+  - `updater_actions::start_background_update_check` checks GitHub Releases 12s after startup and every 2 hours; on self-replaceable installs (Windows user-local, Linux AppImage, macOS `.app`), it automatically downloads & verifies SHA-256 + Ed25519 in the background and notifies the user to 1-click restart & apply.
 
 ## Windows Notifications & Taskbar Integration
 - **Toast Popup Notifications (`src/system/notification.rs`):**
@@ -39,8 +37,12 @@
 - **Taskbar Unread Badge & Flash (`src/system/dock_badge.rs`):**
   - `win_taskbar::publisher_loop()` locates the main visible window via `EnumWindows` and updates `WM_SETICON` (`ICON_BIG` 64×64 + `ICON_SMALL` 32×32) with pixel-baked red unread count badges whenever `tray::unread_total()` changes, destroying previous `HICON` handles cleanly.
   - `dock_badge::flash_taskbar()` invokes `FlashWindowEx` (`FLASHW_TRAY | FLASHW_TIMERNOFG`, 3 flashes) on incoming messages/calls when the window is unfocused.
-- **Sync Modal Access (`src/ui/rail.rs`, `src/ui/settings.rs`):**
+- **Sync Modal Access & Startup Prompt (`src/ui/rail.rs`, `src/ui/settings.rs`, `src/app/events.rs`, `src/system/window_state.rs`):**
   - Dedicated **Sync (`rail-btn-sync`)** button on the left navigation rail above Settings (with live green dot & percentage tooltip while syncing) and a **Đồng bộ** shortcut in Settings → Chung → Tải xuống & lưu trữ so users can reopen the sync popup anytime.
+  - On startup (`boot_session` when restoring an existing logged-in session), if `ShellSettings.prompt_sync_on_startup` (default `true`, configurable in Settings → Hệ thống) is enabled, Cilo automatically opens the Sync modal prompting the user to click **Bắt đầu đồng bộ** to pull missed messages sent/received on mobile while the PC was off.
+- **Custom External Ringtones & Alert Sounds (`src/system/sound.rs`, `src/ui/settings.rs`):**
+  - `sound::import_custom_sound()` validates (`.mp3`/`.wav`/`.ogg`, ≤ 20 MB), sanitizes filenames into `ringtone-<name>.<ext>` or `noti-<name>.<ext>`, copies into `sounds_dir()`, and avoids overwriting bundled sounds; `sound::delete_custom_sound()` deletes user-imported sounds while protecting bundled assets.
+  - Settings → Âm thanh exposes an **"Thêm nhạc chuông ngoài / Thêm âm báo ngoài (.mp3, .wav, .ogg)"** native file picker (via `rfd::AsyncFileDialog` on `spawn_bg`) and a per-row delete button for custom sounds.
 - **Windows Vietnamese IME / EVKey Input Hardening (`src/ui/composer.rs`, `crates/gpui-pre-windows-patch`):**
   - Guards instant emoticon conversion (`convert_instant_shortcode`) so it only runs when typing forward (`val.len() > prev_len`) after a whitespace delimiter (never during fast Backspace or mid-syllable EVKey `SendInput` bursts).
   - Skips `sync_editor_decorations` and redundant `ComposerView::cx.notify()` on plain-text keystrokes (while preserving live `@mention` popup updates whenever `@` is present).

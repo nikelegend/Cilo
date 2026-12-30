@@ -9,7 +9,7 @@ use crate::i18n::t;
 use crate::system::updater::{self, CheckOutcome, UpdatePhase};
 
 /// Khởi chạy kiểm tra cập nhật nền sau khi mở app (trễ 12 giây để không chặn khởi động)
-/// và lặp lại định kỳ mỗi 8 giờ nếu `auto_check_updates` đang bật.
+/// và lặp lại định kỳ mỗi 2 giờ nếu `auto_check_updates` đang bật.
 pub fn start_background_update_check(store: Entity<AppStore>, cx: &mut App) {
     spawn_bg(async {
         updater::cleanup_stale_update_files();
@@ -42,7 +42,7 @@ pub fn start_background_update_check(store: Entity<AppStore>, cx: &mut App) {
                 });
             }
             cx.background_executor()
-                .timer(Duration::from_secs(8 * 3600))
+                .timer(Duration::from_secs(2 * 3600))
                 .await;
         }
     })
@@ -73,7 +73,7 @@ pub fn check_for_updates_now(store: Entity<AppStore>, manual: bool, cx: &mut App
         };
         let hm = updater::now_hhmm();
         cx.update(|cx| {
-            store.update(cx, |s, cx| {
+            let auto_dl = store.update(cx, |s, cx| {
                 // Nếu đang tải/cài đặt thì không ghi đè trạng thái.
                 if matches!(
                     s.update_state.phase,
@@ -81,12 +81,18 @@ pub fn check_for_updates_now(store: Entity<AppStore>, manual: bool, cx: &mut App
                         | UpdatePhase::ReadyToRestart { .. }
                         | UpdatePhase::Applying(_)
                 ) {
-                    return;
+                    return false;
                 }
+                let mut should_auto_download = false;
                 match result {
                     Ok(CheckOutcome::Available(rel)) => {
+                        let can_auto = !manual
+                            && s.shell_settings.auto_check_updates
+                            && s.update_state.install_kind.can_self_replace()
+                            && rel.asset_url.is_some();
                         s.update_state.last_checked_hm = Some(hm);
                         s.update_state.phase = UpdatePhase::Available(*rel);
+                        should_auto_download = can_auto;
                     }
                     Ok(CheckOutcome::UpToDate) => {
                         s.update_state.last_checked_hm = Some(hm);
@@ -101,7 +107,11 @@ pub fn check_for_updates_now(store: Entity<AppStore>, manual: bool, cx: &mut App
                     }
                 }
                 cx.notify();
+                should_auto_download
             });
+            if auto_dl {
+                start_download_update(store.clone(), cx);
+            }
         });
     })
     .detach();
