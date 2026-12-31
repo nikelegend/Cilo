@@ -26,6 +26,42 @@ pub fn is_quitting() -> bool {
     QUITTING.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Cờ toàn cục "ứng dụng đang bị khoá bằng mã PIN" — giúp notification nền ẩn nội dung tin nhắn.
+static APP_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_app_locked_flag(locked: bool) {
+    APP_LOCKED.store(locked, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn is_app_locked_flag() -> bool {
+    APP_LOCKED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Kiểm tra & băm mã PIN khoá màn hình ứng dụng bằng Argon2id (`"<salt_hex>|argon2id$<hash_hex>"`).
+pub fn hash_app_lock_pin(pin: &str) -> Result<String, String> {
+    let trimmed = pin.trim();
+    if !(4..=8).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Mã PIN phải gồm từ 4 đến 8 chữ số".into());
+    }
+    let (salt, hash) = zalo_app::vault::hash_pin_argon2id(trimmed)?;
+    Ok(format!("{salt}|{hash}"))
+}
+
+/// Xác thực mã PIN khoá ứng dụng theo hướng fail-closed tuyệt đối.
+pub fn verify_app_lock_pin(stored: &str, pin: &str) -> bool {
+    let trimmed = pin.trim();
+    if !(4..=8).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Some((salt, hash)) = stored.trim().split_once('|') else {
+        return false;
+    };
+    if salt.is_empty() || !hash.starts_with("argon2id$") {
+        return false;
+    }
+    zalo_app::vault::verify_pin_hash(salt, hash, trimmed).0
+}
+
 // ---------------------------------------------------------------------------
 // Gate "mở modal" lúc khởi động
 // ---------------------------------------------------------------------------

@@ -9,40 +9,110 @@
 //! JSON của Zalo.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use base64::Engine;
 use serde_json::{json, Value};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use zalo_app::AppCore;
 
+pub const ADD_ACCOUNT_TAG: &str = "__add_account__";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountSummary {
+    pub uid: String,
+    pub name: String,
+    pub avatar: String,
+    pub unread: i64,
+}
+
+struct ManagedCore {
+    core: Arc<AppCore>,
+    tag: Arc<RwLock<String>>,
+}
+
 struct Shared {
-    core: std::sync::Arc<AppCore>,
-    events: Mutex<Option<UnboundedReceiver<(String, Value)>>>,
-    /// Bản clone sender để lớp shell (tray/notification) bơm `system-event`
-    /// vào đúng pump mà UI đang đọc.
-    tx: zalo_app::EventTx,
+    data_dir: PathBuf,
+    cores: RwLock<HashMap<String, ManagedCore>>,
+    active_uid: RwLock<String>,
+    login_core: RwLock<ManagedCore>,
+    events: Mutex<Option<UnboundedReceiver<(String, String, Value)>>>,
+    /// Kênh tổng hợp nhận sự kiện gắn thẻ `(account_uid, ev_name, payload)` từ mọi tài khoản.
+    tx: UnboundedSender<(String, String, Value)>,
+    /// Bản clone sender không gắn thẻ để lớp shell (tray/notification) bơm `system-event`.
+    sys_tx: zalo_app::EventTx,
 }
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
 
+fn spawn_managed_core(
+    data_dir: PathBuf,
+    uid_opt: Option<&str>,
+    initial_tag: String,
+    main_tx: UnboundedSender<(String, String, Value)>,
+) -> Result<ManagedCore, String> {
+    let tag = Arc::new(RwLock::new(initial_tag));
+    let tag_fwd = tag.clone();
+    let (ev_tx, mut ev_rx) = unbounded_channel::<(String, Value)>();
+    std::thread::spawn(move || {
+        while let Some((ev, payload)) = ev_rx.blocking_recv() {
+            let cur_tag = tag_fwd.read().map(|g| g.clone()).unwrap_or_default();
+            if main_tx.send((cur_tag, ev, payload)).is_err() {
+                break;
+            }
+        }
+    });
+    let core = AppCore::new_for_account(data_dir, uid_opt, ev_tx)?;
+    Ok(ManagedCore {
+        core: Arc::new(core),
+        tag,
+    })
+}
+
 fn shared() -> &'static Shared {
     SHARED.get_or_init(|| {
-        let dir =
+        let data_dir =
             zalo_app::default_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("cilo"));
-        let (tx, rx) = unbounded_channel();
-        let shell_tx = tx.clone();
-        let core = AppCore::new(dir, tx).expect("khoi tao AppCore that bai");
+        let (tx, rx) = unbounded_channel::<(String, String, Value)>();
+        let (sys_tx, mut sys_rx) = unbounded_channel::<(String, Value)>();
+        let tx_sys = tx.clone();
+        std::thread::spawn(move || {
+            while let Some((ev, payload)) = sys_rx.blocking_recv() {
+                if tx_sys.send((String::new(), ev, payload)).is_err() {
+                    break;
+                }
+            }
+        });
+        let login = spawn_managed_core(data_dir.clone(), None, String::new(), tx.clone())
+            .expect("khoi tao AppCore that bai");
         Shared {
-            core: std::sync::Arc::new(core),
+            data_dir,
+            cores: RwLock::new(HashMap::new()),
+            active_uid: RwLock::new(String::new()),
+            login_core: RwLock::new(login),
             events: Mutex::new(Some(rx)),
-            tx: shell_tx,
+            tx,
+            sys_tx,
         }
     })
 }
 
-fn core() -> &'static AppCore {
-    &shared().core
+fn core() -> Arc<AppCore> {
+    let sh = shared();
+    let active = sh.active_uid.read().map(|g| g.clone()).unwrap_or_default();
+    if !active.is_empty() {
+        if let Ok(cores) = sh.cores.read() {
+            if let Some(mc) = cores.get(&active) {
+                return mc.core.clone();
+            }
+        }
+    }
+    sh.login_core
+        .read()
+        .expect("login_core lock")
+        .core
+        .clone()
 }
 
 /// Thế hệ phiên đăng nhập hiện tại từ `AppCore` (tăng đơn điệu mỗi lần đăng nhập / đăng xuất).
@@ -50,13 +120,235 @@ pub fn current_session_gen() -> u64 {
     core().current_session_gen()
 }
 
-pub fn take_events() -> Option<UnboundedReceiver<(String, Value)>> {
+/// Nhận kênh sự kiện đã gắn thẻ `(account_uid, event_name, payload)` cho đa tài khoản.
+pub fn take_tagged_events() -> Option<UnboundedReceiver<(String, String, Value)>> {
     shared().events.lock().ok()?.take()
 }
 
 /// Sender để `SystemManager` đẩy sự kiện desktop vào event pump của App.
 pub fn events_tx() -> zalo_app::EventTx {
-    shared().tx.clone()
+    shared().sys_tx.clone()
+}
+
+/// Liệt kê toàn bộ tài khoản đang đăng nhập song song.
+pub fn list_accounts() -> Vec<AccountSummary> {
+    let sh = shared();
+    let idx = zalo_app::accounts::load_accounts_index(&sh.data_dir);
+    let cores = sh.cores.read().ok();
+    let mut out = Vec::new();
+    for a in idx.accounts {
+        if cores.as_ref().is_some_and(|m| m.contains_key(&a.uid)) {
+            out.push(AccountSummary {
+                uid: a.uid,
+                name: a.name,
+                avatar: a.avatar,
+                unread: 0,
+            });
+        }
+    }
+    out
+}
+
+pub fn update_account_meta(uid: &str, name: &str, avatar: &str) {
+    let sh = shared();
+    if !uid.trim().is_empty() {
+        let _ = zalo_app::accounts::upsert_account(&sh.data_dir, uid, name, avatar, false);
+    }
+}
+
+/// Khôi phục tất cả tài khoản đã lưu trong `accounts.json` (tự migrate `session.json` cũ).
+/// Mỗi tài khoản giữ 1 `AppCore` + 1 kết nối WebSocket nhẹ song song.
+pub async fn restore_all_accounts() -> (Option<String>, Vec<AccountSummary>) {
+    let sh = shared();
+    let idx = zalo_app::accounts::migrate_legacy_session(&sh.data_dir);
+    if idx.accounts.is_empty() {
+        // Fallback: thử restore bằng login_core nếu có session.json lẻ chưa index.
+        let st = core().session_status().await;
+        if st.get("logged_in").and_then(|v| v.as_bool()) == Some(true) {
+            let uid = st
+                .get("uid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !uid.is_empty() {
+                let _ = promote_login_core_to_active(&uid);
+                return (
+                    Some(uid.clone()),
+                    vec![AccountSummary {
+                        uid,
+                        name: String::new(),
+                        avatar: String::new(),
+                        unread: 0,
+                    }],
+                );
+            }
+        }
+        return (None, Vec::new());
+    }
+
+    let mut tasks = Vec::new();
+    for meta in idx.accounts.clone() {
+        if let Ok(mc) = spawn_managed_core(
+            sh.data_dir.clone(),
+            Some(&meta.uid),
+            meta.uid.clone(),
+            sh.tx.clone(),
+        ) {
+            let c_arc = mc.core.clone();
+            let uid_c = meta.uid.clone();
+            if let Ok(mut cores) = sh.cores.write() {
+                cores.insert(meta.uid.clone(), mc);
+            }
+            tasks.push(tokio::spawn(async move {
+                let st = c_arc.restore_for_uid(&uid_c).await;
+                let ok = st.get("logged_in").and_then(|v| v.as_bool()) == Some(true);
+                (uid_c, ok)
+            }));
+        }
+    }
+
+    let mut restored_uids = Vec::new();
+    for t in tasks {
+        if let Ok((uid, ok)) = t.await {
+            if ok {
+                restored_uids.push(uid);
+            } else if let Ok(mut cores) = sh.cores.write() {
+                cores.remove(&uid);
+            }
+        }
+    }
+
+    if restored_uids.is_empty() {
+        return (None, Vec::new());
+    }
+    let chosen = if restored_uids.iter().any(|u| u == &idx.active_uid) {
+        idx.active_uid.clone()
+    } else {
+        restored_uids[0].clone()
+    };
+    if let Ok(mut act) = sh.active_uid.write() {
+        *act = chosen.clone();
+    }
+    let _ = zalo_app::accounts::set_active_account(&sh.data_dir, &chosen);
+    let summaries = list_accounts();
+    (Some(chosen), summaries)
+}
+
+/// Đưa `login_core` (vừa quét QR thành công) vào danh sách `cores[uid]` và đặt làm tài khoản active.
+pub fn promote_login_core_to_active(uid: &str) -> Result<(), String> {
+    let sh = shared();
+    let uid_clean = uid.trim();
+    if uid_clean.is_empty() {
+        return Err("uid rỗng".into());
+    }
+    let fresh = spawn_managed_core(sh.data_dir.clone(), None, String::new(), sh.tx.clone())?;
+    let promoted = {
+        let mut lc = sh.login_core.write().map_err(|e| e.to_string())?;
+        std::mem::replace(&mut *lc, fresh)
+    };
+    if let Ok(mut tg) = promoted.tag.write() {
+        *tg = uid_clean.to_string();
+    }
+    if let Ok(mut cores) = sh.cores.write() {
+        cores.insert(uid_clean.to_string(), promoted);
+    }
+    if let Ok(mut act) = sh.active_uid.write() {
+        *act = uid_clean.to_string();
+    }
+    let _ = zalo_app::accounts::upsert_account(&sh.data_dir, uid_clean, "", "", true);
+    clear_all_caches();
+    Ok(())
+}
+
+/// Đổi tài khoản active tức thì (`0ms`) sang một tài khoản đang giữ WebSocket song song.
+pub fn switch_active_account(uid: &str) -> Result<(), String> {
+    let sh = shared();
+    let uid_clean = uid.trim();
+    let exists = sh
+        .cores
+        .read()
+        .map(|m| m.contains_key(uid_clean))
+        .unwrap_or(false);
+    if !exists {
+        return Err(format!("Tài khoản {uid_clean} chưa đăng nhập"));
+    }
+    if let Ok(mut act) = sh.active_uid.write() {
+        *act = uid_clean.to_string();
+    }
+    let _ = zalo_app::accounts::set_active_account(&sh.data_dir, uid_clean);
+    clear_all_caches();
+    Ok(())
+}
+
+/// Mở luồng quét QR thêm tài khoản mới (không ảnh hưởng các tài khoản đang chạy).
+pub async fn add_account_qr_start() -> Result<String, String> {
+    let sh = shared();
+    let fresh = spawn_managed_core(
+        sh.data_dir.clone(),
+        None,
+        ADD_ACCOUNT_TAG.to_string(),
+        sh.tx.clone(),
+    )?;
+    let qr_core = fresh.core.clone();
+    {
+        let mut lc = sh.login_core.write().map_err(|e| e.to_string())?;
+        *lc = fresh;
+    }
+    let v = qr_core.qr_start().await?;
+    v.get("qr_image")
+        .and_then(|x| x.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "Phản hồi QR thiếu dữ liệu ảnh".into())
+}
+
+pub async fn add_account_qr_cancel() {
+    let c = shared().login_core.read().ok().map(|lc| lc.core.clone());
+    if let Some(qr_core) = c {
+        let _ = qr_core.qr_cancel().await;
+    }
+}
+
+/// Đăng xuất 1 tài khoản cụ thể; trả về `uid` còn lại sẽ chuyển sang (nếu còn).
+pub async fn logout_account(uid: &str, wipe: bool) -> Result<Option<String>, String> {
+    let sh = shared();
+    let uid_clean = uid.trim().to_string();
+    let removed = sh.cores.write().ok().and_then(|mut m| m.remove(&uid_clean));
+    if let Some(mc) = removed {
+        let _ = mc.core.logout(wipe).await;
+    } else {
+        let _ = core().logout(wipe).await;
+    }
+    let next = sh
+        .cores
+        .read()
+        .ok()
+        .and_then(|m| m.keys().next().cloned());
+    if let Ok(mut act) = sh.active_uid.write() {
+        *act = next.clone().unwrap_or_default();
+    }
+    if let Some(ref n) = next {
+        let _ = zalo_app::accounts::set_active_account(&sh.data_dir, n);
+    }
+    clear_all_caches();
+    Ok(next)
+}
+
+/// Xoá tài khoản hết hạn khỏi bảng điều phối trong RAM.
+pub fn drop_expired_account(uid: &str) -> Option<String> {
+    let sh = shared();
+    let uid_clean = uid.trim();
+    if let Ok(mut m) = sh.cores.write() {
+        m.remove(uid_clean);
+    }
+    let next = sh.cores.read().ok().and_then(|m| m.keys().next().cloned());
+    let was_active = sh.active_uid.read().map(|a| a.as_str() == uid_clean).unwrap_or(false);
+    if was_active {
+        if let Ok(mut act) = sh.active_uid.write() {
+            *act = next.clone().unwrap_or_default();
+        }
+        clear_all_caches();
+    }
+    next
 }
 
 /// Lấy chuỗi Cookie phiên đăng nhập hiện tại (chỉ dùng nội bộ khi cần xác thực
@@ -895,12 +1187,13 @@ fn aux_thread_cache() -> &'static Mutex<(String, Vec<String>, Vec<String>, Vec<S
 }
 
 async fn threads_inner() -> Result<Vec<Thread>, String> {
+    let c = core();
     let (threads, pins, hidden_res, archived_res, labels_res) = tokio::join!(
-        core().threads(),
-        core().get_pin_conversations(),
-        core().get_hidden_conversations(),
-        core().get_archived_conversations(),
-        core().get_conversation_labels(),
+        c.threads(),
+        c.get_pin_conversations(),
+        c.get_hidden_conversations(),
+        c.get_archived_conversations(),
+        c.get_conversation_labels(),
     );
     let vals = threads?;
 
@@ -3242,6 +3535,65 @@ pub fn star(tid: &str, ts: i64, text: &str) -> Result<(), String> {
     core().toggle_star(tid, ts, text).map(|_| ())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct StarredMessage {
+    pub thread_id: String,
+    pub thread_name: String,
+    pub thread_avatar: String,
+    pub is_group: bool,
+    pub msg_id: String,
+    pub cli_id: String,
+    pub mine: bool,
+    pub sender: String,
+    pub text: String,
+    pub ts: i64,
+    pub kind: String,
+}
+
+pub fn starred_messages(
+    thread_id: Option<&str>,
+    query: Option<&str>,
+    limit: usize,
+) -> Vec<StarredMessage> {
+    core()
+        .db
+        .list_starred_messages(thread_id, query, limit)
+        .into_iter()
+        .map(|v| StarredMessage {
+            thread_id: v["thread_id"].as_str().unwrap_or("").to_string(),
+            thread_name: v["thread_name"].as_str().unwrap_or("").to_string(),
+            thread_avatar: v["thread_avatar"].as_str().unwrap_or("").to_string(),
+            is_group: v["is_group"].as_bool().unwrap_or(false),
+            msg_id: v["msg_id"].as_str().unwrap_or("").to_string(),
+            cli_id: v["cli_msg_id"].as_str().unwrap_or("").to_string(),
+            mine: v["direction"].as_str().unwrap_or("") == "me",
+            sender: v["sender"].as_str().unwrap_or("").to_string(),
+            text: v["text"].as_str().unwrap_or("").to_string(),
+            ts: v["ts"].as_i64().unwrap_or(0),
+            kind: v["msg_type"].as_str().unwrap_or("").to_string(),
+        })
+        .collect()
+}
+
+pub fn export_thread_messages(
+    thread_id: &str,
+    from_ts: Option<i64>,
+    to_ts: Option<i64>,
+) -> Vec<crate::app::export::ExportMessage> {
+    core()
+        .db
+        .export_thread_messages(thread_id, from_ts, to_ts)
+        .into_iter()
+        .map(|v| crate::app::export::ExportMessage {
+            mine: v["direction"].as_str().unwrap_or("") == "me",
+            sender: v["sender"].as_str().unwrap_or("").to_string(),
+            text: v["text"].as_str().unwrap_or("").to_string(),
+            ts: v["ts"].as_i64().unwrap_or(0),
+            kind: v["msg_type"].as_str().unwrap_or("").to_string(),
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct SearchHit {
     pub thread_id: String,
@@ -4386,59 +4738,70 @@ pub fn photo_caption_of(m: &Message) -> String {
 // ---------------------------------------------------------------------------
 
 pub async fn sync_status() -> Result<Value, String> {
-    zalo_app::sync::status(&shared().core.sync)
+    zalo_app::sync::status(&core().sync)
 }
 
 pub async fn sync_start() -> Result<Value, String> {
-    zalo_app::sync::start(&shared().core).await
+    let c = core();
+    zalo_app::sync::start(&c).await
 }
 
 pub async fn sync_start_full() -> Result<Value, String> {
-    zalo_app::sync::start_full(&shared().core).await
+    let c = core();
+    zalo_app::sync::start_full(&c).await
 }
 
 pub async fn sync_cancel() -> Result<Value, String> {
-    zalo_app::sync::cancel(shared().core.as_ref())
+    let c = core();
+    zalo_app::sync::cancel(c.as_ref())
         .await
         .map(|_| json!({"ok": true}))
 }
 
 pub async fn call_invite(peer_uid: &str, video: bool) -> Result<Value, String> {
-    zalo_app::call::invite(&shared().core, peer_uid, video).await
+    let c = core();
+    zalo_app::call::invite(&c, peer_uid, video).await
 }
 
 pub async fn call_accept_with_options(
     call_id: &str,
     cam_start_off: bool,
 ) -> Result<Value, String> {
-    zalo_app::call::accept_with_options(&shared().core, call_id, cam_start_off).await
+    let c = core();
+    zalo_app::call::accept_with_options(&c, call_id, cam_start_off).await
 }
 
 pub async fn call_decline(call_id: &str) -> Result<Value, String> {
-    zalo_app::call::decline(&shared().core, call_id).await
+    let c = core();
+    zalo_app::call::decline(&c, call_id).await
 }
 
 pub async fn call_hangup(call_id: &str) -> Result<Value, String> {
-    zalo_app::call::hangup(shared().core.as_ref(), call_id).await
+    let c = core();
+    zalo_app::call::hangup(c.as_ref(), call_id).await
 }
 
 pub async fn call_mute(call_id: &str, muted: bool) -> Result<Value, String> {
-    zalo_app::call::mute(shared().core.as_ref(), call_id, muted).await
+    let c = core();
+    zalo_app::call::mute(c.as_ref(), call_id, muted).await
 }
 
 pub async fn call_speaker_off(off: bool) -> Result<Value, String> {
-    zalo_app::call::set_speaker_off(&shared().core, off).await
+    let c = core();
+    zalo_app::call::set_speaker_off(&c, off).await
 }
 
 pub async fn call_camera(on: bool) -> Result<Value, String> {
-    zalo_app::call::set_camera(&shared().core, on).await
+    let c = core();
+    zalo_app::call::set_camera(&c, on).await
 }
 
 pub async fn call_set_audio_device(
     input: Option<String>,
     output: Option<String>,
 ) -> Result<Value, String> {
-    zalo_app::call::set_audio_device(&shared().core, input, output).await
+    let c = core();
+    zalo_app::call::set_audio_device(&c, input, output).await
 }
 
 pub fn list_audio_devices() -> (Vec<(String, String)>, Vec<(String, String)>) {
@@ -4446,15 +4809,18 @@ pub fn list_audio_devices() -> (Vec<(String, String)>, Vec<(String, String)>) {
 }
 
 pub fn default_audio_devices() -> (String, String) {
-    zalo_app::call::default_audio_devices(&shared().core)
+    let c = core();
+    zalo_app::call::default_audio_devices(&c)
 }
 
 pub fn saved_audio_device_prefs() -> (String, String) {
-    zalo_app::call::saved_audio_device_prefs(&shared().core)
+    let c = core();
+    zalo_app::call::saved_audio_device_prefs(&c)
 }
 
 pub fn saved_video_device_pref() -> String {
-    zalo_app::call::saved_video_device_pref(&shared().core)
+    let c = core();
+    zalo_app::call::saved_video_device_pref(&c)
 }
 
 pub fn list_video_devices() -> Vec<(String, String, bool)> {
@@ -4462,20 +4828,30 @@ pub fn list_video_devices() -> Vec<(String, String, bool)> {
 }
 
 pub fn default_video_device() -> String {
-    zalo_app::call::default_video_device(&shared().core)
+    let c = core();
+    zalo_app::call::default_video_device(&c)
 }
 
 pub fn set_video_device(path: &str) {
-    zalo_app::call::set_video_device(&shared().core, path);
+    let c = core();
+    zalo_app::call::set_video_device(&c, path);
+}
+
+pub async fn call_set_video_device(path: String) -> Result<Value, String> {
+    let c = core();
+    zalo_app::call::set_video_device(&c, &path);
+    let _ = zalo_app::call::restart_camera_if_on(&c);
+    zalo_app::group_engine::restart_camera_if_on(&c).await
 }
 
 pub async fn group_set_video_device(path: String) -> Result<Value, String> {
-    zalo_app::call::set_video_device(&shared().core, &path);
-    zalo_app::group_engine::restart_camera_if_on(&shared().core).await
+    let c = core();
+    zalo_app::call::set_video_device(&c, &path);
+    zalo_app::group_engine::restart_camera_if_on(&c).await
 }
 
 pub fn rich_cache_dir() -> std::path::PathBuf {
-    shared().core.data_dir.join("rich-cache")
+    core().data_dir.join("rich-cache")
 }
 
 // ---------------------------------------------------------------------------
@@ -4507,50 +4883,61 @@ pub async fn group_start(
         })
         .map(|m| (m.uid.trim().to_string(), m.name.clone(), m.avatar.clone()))
         .collect();
-    zalo_app::group_engine::start(&shared().core, conv_id, name, avatar, video, &members).await
+    let c = core();
+    zalo_app::group_engine::start(&c, conv_id, name, avatar, video, &members).await
 }
 
 pub async fn group_accept(call_id: &str) -> Result<Value, String> {
-    zalo_app::group_engine::accept(&shared().core, call_id).await
+    let c = core();
+    zalo_app::group_engine::accept(&c, call_id).await
 }
 
 pub async fn group_decline(call_id: &str) -> Result<Value, String> {
-    zalo_app::group_engine::decline(&shared().core, call_id).await
+    let c = core();
+    zalo_app::group_engine::decline(&c, call_id).await
 }
 
 pub async fn group_hangup() -> Result<Value, String> {
-    zalo_app::group_engine::hangup(&shared().core).await
+    let c = core();
+    zalo_app::group_engine::hangup(&c).await
 }
 
 pub async fn group_mute(muted: bool) -> Result<Value, String> {
-    zalo_app::group_engine::set_muted(&shared().core, muted).await
+    let c = core();
+    zalo_app::group_engine::set_muted(&c, muted).await
 }
 
 pub async fn group_camera(on: bool) -> Result<Value, String> {
-    zalo_app::group_engine::set_camera(&shared().core, on).await
+    let c = core();
+    zalo_app::group_engine::set_camera(&c, on).await
 }
 
 pub async fn group_speaker_off(off: bool) -> Result<Value, String> {
-    zalo_app::group_engine::set_speaker_off(&shared().core, off).await
+    let c = core();
+    zalo_app::group_engine::set_speaker_off(&c, off).await
 }
 
 pub async fn group_set_audio_device(
     input: Option<String>,
     output: Option<String>,
 ) -> Result<Value, String> {
-    zalo_app::group_engine::set_audio_device(&shared().core, input, output).await
+    let c = core();
+    zalo_app::group_engine::set_audio_device(&c, input, output).await
 }
 
 pub async fn group_screen_share(on: bool) -> Result<Value, String> {
-    zalo_app::group_engine::set_screen_share(&shared().core, on).await
+    let c = core();
+    zalo_app::group_engine::set_screen_share(&c, on).await
 }
 
 pub async fn call_screen_share(on: bool) -> Result<Value, String> {
-    zalo_app::call_engine::set_screen_share(&shared().core, on).await
+    let c = core();
+    zalo_app::call_engine::set_screen_share(&c, on).await
 }
 
 pub async fn group_invite_call(user_ids: &[String]) -> Result<Value, String> {
-    zalo_app::group_engine::invite_members(&shared().core, user_ids).await
+    let c = core();
+    zalo_app::group_engine::invite_members(&c, user_ids).await
 }
 
 pub async fn group_rejoin(
@@ -4561,7 +4948,8 @@ pub async fn group_rejoin(
     avatar: &str,
     video: bool,
 ) -> Result<Value, String> {
-    zalo_app::group_engine::rejoin(&shared().core, call_id, group_id, host_id, name, avatar, video)
+    let c = core();
+    zalo_app::group_engine::rejoin(&c, call_id, group_id, host_id, name, avatar, video)
         .await
 }
 
@@ -5680,8 +6068,8 @@ fn valid_packs(packs: Vec<StickerPack>) -> Vec<StickerPack> {
 }
 
 fn packs_file() -> Option<std::path::PathBuf> {
-    if let Some(st) = SHARED.get() {
-        let dir = st.core.account_data_dir();
+    if SHARED.get().is_some() {
+        let dir = core().account_data_dir();
         return Some(dir.join("cilo-packs.json"));
     }
     zalo_app::default_data_dir()

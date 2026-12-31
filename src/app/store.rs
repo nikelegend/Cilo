@@ -21,6 +21,32 @@ pub const GROUP_INFO_CACHE_CAP: usize = 64;
 pub const POLL_CACHE_CAP: usize = 256;
 pub const NOTIFS_READ_IDS_CAP: usize = 2048;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountUiItem {
+    pub uid: String,
+    pub name: String,
+    pub avatar: String,
+    pub unread: i64,
+}
+
+#[derive(Clone, Default)]
+pub struct AccountUiSnapshot {
+    pub threads: Vec<api::Thread>,
+    pub active: Option<String>,
+    pub messages: Vec<api::Message>,
+    pub me: api::MeProfile,
+    pub draft: String,
+    pub drafts: HashMap<String, String>,
+    pub conv_labels: Vec<api::ConvLabel>,
+    pub friends: Vec<api::FriendItem>,
+    pub group_info_cache: HashMap<String, api::GroupInfo>,
+    pub rail_tab: usize,
+    pub sync_progress: SyncProgress,
+    pub session_gen: u64,
+    pub has_older: bool,
+    pub has_newer: bool,
+}
+
 pub struct AppStore {
     // --- Đăng nhập / Phiên ---
     pub session_gen: u64,
@@ -33,6 +59,16 @@ pub struct AppStore {
     pub qr_busy: bool,
     pub qr_name: String,
     pub qr_avatar: String,
+    // --- Đa tài khoản (Multi-Account) ---
+    pub accounts: Vec<AccountUiItem>,
+    pub account_snapshots: HashMap<String, AccountUiSnapshot>,
+    pub add_account_open: bool,
+    pub add_qr_image: Option<String>,
+    pub add_qr_msg: String,
+    pub add_qr_err: bool,
+    pub add_qr_busy: bool,
+    pub add_qr_name: String,
+    pub add_qr_avatar: String,
 
     // --- Hội thoại & Tin nhắn ---
     pub threads: Vec<api::Thread>,
@@ -73,11 +109,14 @@ pub struct AppStore {
 
     // --- Soạn tin & Đính kèm ---
     pub draft: String,
+    /// Bản nháp tin nhắn chưa gửi theo từng `thread_id` (lưu khi chuyển hội thoại).
+    pub drafts: HashMap<String, String>,
     pub pending_attachments: Vec<PendingAttachment>,
     pub composer_fmt_open: bool,
     pub composer_fmt: ComposerFmt,
     pub rich_styles_json: Option<Value>,
     pub typing_until: u64,
+    pub screenshot_busy: bool,
 
     // --- Panel Thông tin & Popup Nhóm/Người ---
     pub show_info: bool,
@@ -158,6 +197,20 @@ pub struct AppStore {
     pub storage_modal_open: bool,
     /// Mở modal Quản lý tương tác (`Some(0)` = Bạn bè, `Some(1)` = Nhóm).
     pub contact_manager_open: Option<usize>,
+    /// Hộp thoại nhảy nhanh hội thoại (`Ctrl+K`).
+    pub quick_switcher_open: bool,
+    /// Popover chọn nhanh Không làm phiền (DND) cạnh thanh Rail.
+    pub dnd_popover_open: bool,
+    /// Modal xem tất cả tin nhắn đã đánh dấu sao (⭐).
+    pub starred_open: bool,
+    /// Khi `Some(tid)`, mở modal sao lọc sẵn theo hội thoại hiện tại.
+    pub starred_filter_tid: Option<String>,
+    /// Modal xuất lịch sử trò chuyện `(thread_id, name, is_group)`.
+    pub export_modal: Option<(String, String, bool)>,
+    /// Trạng thái khoá màn hình ứng dụng bằng mã PIN (`Ctrl+L` hoặc tự khoá khi rảnh).
+    pub app_locked: bool,
+    /// Mốc thao tác gần nhất của người dùng (dùng cho tự khoá khi rảnh).
+    pub last_activity: std::time::Instant,
     pub sync_msg: String,
     pub sync_progress: SyncProgress,
     pub chat_menu: bool,
@@ -270,6 +323,15 @@ impl AppStore {
             qr_busy: false,
             qr_name: String::new(),
             qr_avatar: String::new(),
+            accounts: Vec::new(),
+            account_snapshots: HashMap::new(),
+            add_account_open: false,
+            add_qr_image: None,
+            add_qr_msg: String::new(),
+            add_qr_err: false,
+            add_qr_busy: false,
+            add_qr_name: String::new(),
+            add_qr_avatar: String::new(),
             threads: Vec::new(),
             active: None,
             messages: Vec::new(),
@@ -304,11 +366,13 @@ impl AppStore {
             pin_check_gen: 0,
             pin_matched_tids: HashSet::new(),
             draft: String::new(),
+            drafts: HashMap::new(),
             pending_attachments: Vec::new(),
             composer_fmt_open: false,
             composer_fmt: ComposerFmt::default(),
             rich_styles_json: None,
             typing_until: 0,
+            screenshot_busy: false,
             show_info: false,
             group_popup_open: false,
             group_popup_settings: false,
@@ -378,6 +442,13 @@ impl AppStore {
             sync_open: false,
             storage_modal_open: false,
             contact_manager_open: None,
+            quick_switcher_open: false,
+            dnd_popover_open: false,
+            starred_open: false,
+            starred_filter_tid: None,
+            export_modal: None,
+            app_locked: false,
+            last_activity: std::time::Instant::now(),
             sync_msg: String::new(),
             sync_progress: SyncProgress::default(),
             chat_menu: false,
@@ -567,11 +638,21 @@ impl AppStore {
         self.person_card = None;
 
         self.draft.clear();
+        self.drafts.clear();
         self.pending_attachments.clear();
         self.composer_fmt_open = false;
         self.composer_fmt.clear();
         self.rich_styles_json = None;
         self.typing_until = 0;
+        self.screenshot_busy = false;
+        self.quick_switcher_open = false;
+        self.dnd_popover_open = false;
+        self.starred_open = false;
+        self.starred_filter_tid = None;
+        self.export_modal = None;
+        self.add_account_open = false;
+        self.app_locked = false;
+        crate::system::set_app_locked_flag(false);
         self.reply_to = None;
 
         self.chat_menu = false;
@@ -784,7 +865,91 @@ impl AppStore {
     }
 
     pub fn sync_unread_badge(&self) {
-        system::SystemManager::set_unread(self.unread_total());
+        system::SystemManager::set_unread(self.total_unread_all_accounts());
+    }
+
+    /// Tổng số tin chưa đọc trên tất cả tài khoản (active lấy trực tiếp từ `threads`,
+    /// background lấy từ `acc.unread`).
+    pub fn total_unread_all_accounts(&self) -> i64 {
+        let active_unread = self.unread_total();
+        let bg_unread: i64 = self
+            .accounts
+            .iter()
+            .filter(|a| a.uid != self.my_uid)
+            .map(|a| a.unread.max(0))
+            .sum();
+        active_unread + bg_unread
+    }
+
+    /// Chụp nhanh trạng thái UI của tài khoản active hiện tại vào `account_snapshots` để hot-switch 0ms.
+    pub fn save_active_account_snapshot(&mut self) {
+        if self.my_uid.is_empty() {
+            return;
+        }
+        self.save_active_draft();
+        let active_unread = self.unread_total();
+        let my_uid = self.my_uid.clone();
+        let me_name = self.me.name.clone();
+        let me_avatar = self.me.avatar.clone();
+        if let Some(acc) = self.accounts.iter_mut().find(|a| a.uid == my_uid) {
+            acc.unread = active_unread;
+            if !me_name.trim().is_empty() {
+                acc.name = me_name;
+            }
+            if !me_avatar.trim().is_empty() {
+                acc.avatar = me_avatar;
+            }
+        }
+        self.account_snapshots.insert(
+            my_uid,
+            AccountUiSnapshot {
+                threads: self.threads.clone(),
+                active: self.active.clone(),
+                messages: self.messages.clone(),
+                me: self.me.clone(),
+                draft: self.draft.clone(),
+                drafts: self.drafts.clone(),
+                conv_labels: self.conv_labels.clone(),
+                friends: self.friends.clone(),
+                group_info_cache: self.group_info_cache.clone(),
+                rail_tab: self.rail_tab,
+                sync_progress: self.sync_progress.clone(),
+                session_gen: self.session_gen,
+                has_older: self.has_older,
+                has_newer: self.has_newer,
+            },
+        );
+    }
+
+    /// Khôi phục snapshot của tài khoản `uid` (nếu đã lưu trước đó). Trả về `true` nếu có cache RAM.
+    pub fn restore_account_snapshot(&mut self, uid: &str) -> bool {
+        let Some(snap) = self.account_snapshots.remove(uid) else {
+            return false;
+        };
+        self.threads = snap.threads;
+        self.active = snap.active;
+        self.messages = snap.messages;
+        self.me = snap.me;
+        self.draft = snap.draft;
+        self.drafts = snap.drafts;
+        self.conv_labels = snap.conv_labels;
+        self.friends = snap.friends;
+        self.group_info_cache = snap.group_info_cache;
+        self.rail_tab = snap.rail_tab;
+        self.sync_progress = snap.sync_progress;
+        self.session_gen = snap.session_gen;
+        self.has_older = snap.has_older;
+        self.has_newer = snap.has_newer;
+        if let Some(tid) = self.active.as_deref() {
+            if let Some(gi) = self.group_info_cache.get(tid).cloned() {
+                self.set_group_info(gi);
+            }
+        }
+        let unread = self.unread_total();
+        if let Some(acc) = self.accounts.iter_mut().find(|a| a.uid == uid) {
+            acc.unread = unread;
+        }
+        true
     }
 
     pub fn downloaded_packs(&self) -> Vec<api::StickerPack> {
@@ -815,6 +980,7 @@ impl AppStore {
         self.react_for = None;
         self.react_more_open = false;
         self.side_filter_open = false;
+        self.dnd_popover_open = false;
     }
 
     pub fn close_overlay_modals(&mut self) {
@@ -845,8 +1011,44 @@ impl AppStore {
         self.sync_open = false;
         self.storage_modal_open = false;
         self.contact_manager_open = None;
+        self.quick_switcher_open = false;
+        self.starred_open = false;
+        self.starred_filter_tid = None;
+        self.export_modal = None;
+        self.add_account_open = false;
         self.logout_confirm = false;
         self.profile_modal_open = false;
+    }
+
+    /// Lưu bản nháp hiện tại của hội thoại đang mở vào `self.drafts` (nếu có chữ) hoặc xoá nếu rỗng.
+    pub fn save_active_draft(&mut self) {
+        if let Some(tid) = self.active.as_ref() {
+            if self.draft.trim().is_empty() {
+                self.drafts.remove(tid);
+            } else {
+                self.drafts.insert(tid.clone(), self.draft.clone());
+            }
+        }
+    }
+
+    /// Xoá bản nháp đã lưu của một hội thoại (gọi sau khi gửi tin thành công).
+    pub fn clear_draft_for(&mut self, tid: &str) {
+        self.drafts.remove(tid);
+    }
+
+    /// Đặt trạng thái khoá màn hình ứng dụng bằng mã PIN và đồng bộ cờ ẩn nội dung thông báo.
+    pub fn set_app_locked(&mut self, locked: bool) {
+        self.app_locked = locked;
+        crate::system::set_app_locked_flag(locked);
+        if locked {
+            self.close_overlay_modals();
+            self.close_popovers();
+        }
+    }
+
+    /// Ghi nhận người dùng vừa tương tác (reset đồng hồ tự khoá khi rảnh).
+    pub fn note_user_activity(&mut self) {
+        self.last_activity = std::time::Instant::now();
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>, error: bool, cx: &mut Context<Self>) {
@@ -1037,4 +1239,29 @@ pub fn build_lightbox_gallery(
         items.len().saturating_sub(1)
     };
     (items, index)
+}
+
+#[cfg(test)]
+mod store_draft_tests {
+    use super::*;
+
+    #[test]
+    fn per_thread_draft_helpers_save_replace_and_clear() {
+        let mut s = AppStore::new();
+        s.active = Some("t1".into());
+        s.draft = "Chào An".into();
+        s.save_active_draft();
+        assert_eq!(s.drafts.get("t1").map(String::as_str), Some("Chào An"));
+
+        // Chuyển sang t2 rỗng → vẫn giữ nháp t1, không lưu nháp trắng cho t2.
+        s.active = Some("t2".into());
+        s.draft = "   ".into();
+        s.save_active_draft();
+        assert!(!s.drafts.contains_key("t2"));
+        assert_eq!(s.drafts.get("t1").map(String::as_str), Some("Chào An"));
+
+        // Gửi tin ở t1 → xoá sạch nháp t1.
+        s.clear_draft_for("t1");
+        assert!(!s.drafts.contains_key("t1"));
+    }
 }

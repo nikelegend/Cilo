@@ -1,6 +1,13 @@
 # Plan: Multi-Account Support (2+ Accounts in 1 App)
 
-> Status: **Planned (Backlog)**
+> Status: **Implemented** (verified with workspace checks, unit tests, and clippy)
+
+## Implementation Summary
+- **Phase 1 (Per-Account Storage):** `crates/zalo-app/src/accounts.rs` (`accounts.json`, auto-migration from legacy `session.json` into `accounts/<uid>/session.json`), `AppCore::new_for_account`, `restore_for_uid`, per-account save/cleanup in `session.rs`.
+- **Phase 2 (`AccountRegistry`):** `src/api.rs` manages `cores: HashMap<String, ManagedCore>`, `active_uid`, `login_core`, `ADD_ACCOUNT_TAG = "__add_account__"`, and tagged `(account_uid, event, payload)` stream via `take_tagged_events()`.
+- **Phase 3 (UI State & Event Routing):** `src/app/store.rs` (`AccountUiItem`, `AccountUiSnapshot`, `save_active_account_snapshot`, `restore_account_snapshot`, `total_unread_all_accounts`) and `src/app/events.rs` (`handle_tagged_event`, `handle_add_account_event`, `switch_account`, `logout_account`, `load_me` metadata sync).
+- **Phase 4 (Switcher & Add-Account UI):** `src/ui/rail.rs` (inactive account avatars with unread badges + `+` button), `src/ui/add_account.rs` (`AddAccountModalView`, `deferred(65)`), and `Ctrl+1..=9` hot-switch in `src/ui/mod.rs`.
+- **Phase 5 (OS Integration):** Total unread badge summed across all accounts, background notifications & incoming calls prefixed with `[<AccountName>]`, and `account_uid`-aware `open-thread` switching.
 
 ## Existing Multi-Account-Ready Foundations
 - `crates/zalo-app/src/db.rs`: SQLCipher DB already isolated per account at `<data_dir>/accounts/<uid>/zalo-lite.db`.

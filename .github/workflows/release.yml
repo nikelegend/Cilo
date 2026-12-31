@@ -166,7 +166,7 @@ jobs:
         run: |
           cargo test --release --bin cilo -- --skip live
           cargo test --release -p zalo-media --lib
-      - name: Fetch pinned FFmpeg essentials for Windows (ffmpeg.exe + ffprobe.exe)
+      - name: Fetch pinned FFmpeg essentials for Windows (ffmpeg.exe only — ffprobe probed via ffmpeg -i)
         shell: pwsh
         run: |
           $ffmpegUrl = "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip"
@@ -184,15 +184,13 @@ jobs:
           Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
 
           $ffmpegExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
-          $ffprobeExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
           $ffmpegLic = Get-ChildItem -Path $extractDir -Recurse -Filter "LICENSE" | Select-Object -First 1
-          if (-not $ffmpegExe -or -not $ffprobeExe) {
-            throw "ffmpeg.exe or ffprobe.exe not found inside FFmpeg archive"
+          if (-not $ffmpegExe) {
+            throw "ffmpeg.exe not found inside FFmpeg archive"
           }
 
           New-Item -ItemType Directory -Force -Path dist/cilo-windows-x64/bin | Out-Null
           Copy-Item $ffmpegExe.FullName dist/cilo-windows-x64/bin/ffmpeg.exe -Force
-          Copy-Item $ffprobeExe.FullName dist/cilo-windows-x64/bin/ffprobe.exe -Force
           if ($ffmpegLic) {
             Copy-Item $ffmpegLic.FullName dist/cilo-windows-x64/bin/FFMPEG-LICENSE.txt -Force
           }
@@ -202,8 +200,8 @@ jobs:
           $versionLine = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
           $version = $versionLine.Matches[0].Groups[1].Value
           New-Item -ItemType Directory -Force -Path dist/cilo-windows-x64/bin | Out-Null
-          if (-not (Test-Path "dist/cilo-windows-x64/bin/ffmpeg.exe") -or -not (Test-Path "dist/cilo-windows-x64/bin/ffprobe.exe")) {
-            throw "Bundled Windows bin/ffmpeg.exe or bin/ffprobe.exe is missing"
+          if (-not (Test-Path "dist/cilo-windows-x64/bin/ffmpeg.exe")) {
+            throw "Bundled Windows bin/ffmpeg.exe is missing"
           }
           Copy-Item target/release/cilo.exe dist/cilo-windows-x64/cilo.exe -Force
           Copy-Item assets/cilo.ico dist/cilo-windows-x64/cilo.ico -Force
@@ -265,14 +263,12 @@ jobs:
             install_name_tool -change "$OPUS_DYLIB" "@executable_path/../Frameworks/$OPUS_NAME" "$BIN"
           fi
 
-          # Bundle static ffmpeg + ffprobe inside Cilo.app/Contents/MacOS/bin/ for video playback
+          # Bundle static ffmpeg inside Cilo.app/Contents/MacOS/bin/ (metadata probed via ffmpeg -i)
           mkdir -p dist/Cilo.app/Contents/MacOS/bin
-          for tool in ffmpeg ffprobe; do
-            curl -fsSL --retry 3 "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/${tool}.zip" -o "$RUNNER_TEMP/${tool}-macos-arm64.zip"
-            unzip -o "$RUNNER_TEMP/${tool}-macos-arm64.zip" "$tool" -d dist/Cilo.app/Contents/MacOS/bin
-            chmod 755 "dist/Cilo.app/Contents/MacOS/bin/$tool"
-            "dist/Cilo.app/Contents/MacOS/bin/$tool" -version | head -n 1
-          done
+          curl -fsSL --retry 3 "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip" -o "$RUNNER_TEMP/ffmpeg-macos-arm64.zip"
+          unzip -o "$RUNNER_TEMP/ffmpeg-macos-arm64.zip" ffmpeg -d dist/Cilo.app/Contents/MacOS/bin
+          chmod 755 dist/Cilo.app/Contents/MacOS/bin/ffmpeg
+          dist/Cilo.app/Contents/MacOS/bin/ffmpeg -version | head -n 1
 
           cat > dist/Cilo.app/Contents/Info.plist <<EOF
           <?xml version="1.0" encoding="UTF-8"?>

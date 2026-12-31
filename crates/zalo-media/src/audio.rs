@@ -2,6 +2,7 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+#[cfg(target_os = "linux")]
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -495,6 +496,98 @@ fn find_cpal_output_device(name: &str) -> Option<cpal::Device> {
     host.default_output_device()
 }
 
+#[cfg(target_os = "windows")]
+struct HighResTimerGuard;
+
+#[cfg(target_os = "windows")]
+impl HighResTimerGuard {
+    fn new() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(uPeriod: u32) -> u32;
+        }
+        unsafe {
+            timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeEndPeriod(uPeriod: u32) -> u32;
+        }
+        unsafe {
+            timeEndPeriod(1);
+        }
+    }
+}
+
+#[allow(dead_code)]
+struct StreamingResampler {
+    src_rate: f64,
+    dst_rate: f64,
+    phase: f64,
+    prev_sample: f32,
+    has_prev: bool,
+}
+
+#[allow(dead_code)]
+impl StreamingResampler {
+    fn new(src_rate: u32, dst_rate: u32) -> Self {
+        Self {
+            src_rate: src_rate.max(8_000) as f64,
+            dst_rate: dst_rate.max(8_000) as f64,
+            phase: 0.0,
+            prev_sample: 0.0,
+            has_prev: false,
+        }
+    }
+
+    fn process(&mut self, samples: &[f32]) -> Vec<f32> {
+        if samples.is_empty() {
+            return Vec::new();
+        }
+        if (self.src_rate - self.dst_rate).abs() < f64::EPSILON {
+            self.prev_sample = *samples.last().unwrap_or(&0.0);
+            self.has_prev = true;
+            return samples.to_vec();
+        }
+        let step = self.src_rate / self.dst_rate;
+        let len = samples.len();
+        let est = ((len as f64 / step).ceil() as usize).saturating_add(2);
+        let mut out = Vec::with_capacity(est);
+        let mut pos = self.phase;
+        // Stop before `len - 1` so the final sample is held as `prev_sample` and smoothly
+        // interpolated toward `next_chunk[0]` on the following call (zero boundary flat-steps).
+        let limit = (len - 1) as f64;
+        while pos < limit {
+            let idx_f = pos.floor();
+            let frac = (pos - idx_f) as f32;
+            let s0 = if idx_f < 0.0 {
+                if self.has_prev {
+                    self.prev_sample
+                } else {
+                    samples[0]
+                }
+            } else {
+                samples[idx_f as usize]
+            };
+            let next_i = (idx_f as isize + 1).clamp(0, (len - 1) as isize) as usize;
+            let s1 = samples[next_i];
+            out.push((s0 + (s1 - s0) * frac).clamp(-1.0, 1.0));
+            pos += step;
+        }
+        self.phase = pos - len as f64;
+        self.prev_sample = samples[len - 1];
+        self.has_prev = true;
+        out
+    }
+}
+
 #[allow(dead_code)]
 struct CpalCapture {
     _stream: cpal::Stream,
@@ -504,9 +597,10 @@ struct CpalCapture {
 
 #[allow(dead_code)]
 impl CpalCapture {
-    fn open(dev_name_hint: &str) -> Option<Self> {
-        let device = find_cpal_input_device(dev_name_hint)?;
-        let def_cfg = device.default_input_config().ok()?;
+    fn open_device(device: &cpal::Device) -> Result<Self, String> {
+        let def_cfg = device
+            .default_input_config()
+            .map_err(|e| format!("default_input_config: {e}"))?;
         let src_rate = def_cfg.sample_rate().max(8_000);
         let channels = (def_cfg.channels() as usize).max(1);
         let fmt = def_cfg.sample_format();
@@ -515,7 +609,8 @@ impl CpalCapture {
         let (tx, rx) = sync_channel::<Vec<i16>>(16);
         let alive = Arc::new(AtomicBool::new(true));
         let alive_err = alive.clone();
-        let err_fn = move |_err: cpal::Error| {
+        let err_fn = move |err: cpal::Error| {
+            eprintln!("[audio] cpal capture stream error: {err}");
             alive_err.store(false, Ordering::Relaxed);
         };
 
@@ -537,7 +632,7 @@ impl CpalCapture {
                     err_fn,
                     None,
                 )
-                .ok()?,
+                .map_err(|e| format!("build_input_stream f32: {e}"))?,
             cpal::SampleFormat::I16 => device
                 .build_input_stream(
                     stream_cfg,
@@ -554,7 +649,7 @@ impl CpalCapture {
                     err_fn,
                     None,
                 )
-                .ok()?,
+                .map_err(|e| format!("build_input_stream i16: {e}"))?,
             cpal::SampleFormat::U16 => device
                 .build_input_stream(
                     stream_cfg,
@@ -572,15 +667,68 @@ impl CpalCapture {
                     err_fn,
                     None,
                 )
-                .ok()?,
-            _ => return None,
+                .map_err(|e| format!("build_input_stream u16: {e}"))?,
+            cpal::SampleFormat::I32 => device
+                .build_input_stream(
+                    stream_cfg,
+                    move |data: &[i32], _: &cpal::InputCallbackInfo| {
+                        let mut mono = Vec::with_capacity(data.len() / channels + 1);
+                        for frame in data.chunks(channels) {
+                            let sum: f32 =
+                                frame.iter().map(|&s| s as f32 / 2_147_483_648.0).sum();
+                            mono.push(sum / frame.len().max(1) as f32);
+                        }
+                        ds.push_mono_f32(&mono, |f| {
+                            let _ = tx.try_send(f);
+                        });
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("build_input_stream i32: {e}"))?,
+            other => return Err(format!("unsupported input sample format: {other:?}")),
         };
-        stream.play().ok()?;
-        Some(Self {
+        stream
+            .play()
+            .map_err(|e| format!("input stream play: {e}"))?;
+        Ok(Self {
             _stream: stream,
             rx,
             alive,
         })
+    }
+
+    fn open(dev_name_hint: &str) -> Option<Self> {
+        let trimmed = dev_name_hint.trim();
+        let is_explicit = !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("default");
+        if let Some(device) = find_cpal_input_device(dev_name_hint) {
+            match Self::open_device(&device) {
+                Ok(cap) => return Some(cap),
+                Err(err) => {
+                    let chosen = dev_name(&device, "input");
+                    eprintln!("[audio] không mở được mic '{chosen}' (hint='{trimmed}'): {err}");
+                }
+            }
+        }
+        if is_explicit {
+            let def = cpal::default_host().default_input_device()?;
+            match Self::open_device(&def) {
+                Ok(cap) => {
+                    eprintln!(
+                        "[audio] đã fallback về mic mặc định '{}'",
+                        dev_name(&def, "default")
+                    );
+                    return Some(cap);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[audio] fallback mic mặc định '{}' lỗi: {err}",
+                        dev_name(&def, "default")
+                    );
+                }
+            }
+        }
+        None
     }
 
     fn recv_frame(&self, stop: &AtomicBool, reload: &AtomicBool) -> Option<Vec<i16>> {
@@ -602,40 +750,57 @@ impl CpalCapture {
 struct CpalPlayback {
     _stream: cpal::Stream,
     ring: Arc<Mutex<VecDeque<f32>>>,
-    dst_rate: u32,
+    resampler: Mutex<StreamingResampler>,
     max_ring_samples: usize,
+    min_prefill_samples: usize,
+    primed: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
 }
 
 #[allow(dead_code)]
 impl CpalPlayback {
-    fn open(dev_name_hint: &str) -> Option<Self> {
-        let device = find_cpal_output_device(dev_name_hint)?;
-        let def_cfg = device.default_output_config().ok()?;
+    fn open_device(device: &cpal::Device) -> Result<Self, String> {
+        let def_cfg = device
+            .default_output_config()
+            .map_err(|e| format!("default_output_config: {e}"))?;
         let dst_rate = def_cfg.sample_rate().max(8_000);
         let channels = (def_cfg.channels() as usize).max(1);
         let fmt = def_cfg.sample_format();
         let stream_cfg: cpal::StreamConfig = def_cfg.into();
 
-        // Giữ bộ đệm tối đa ~240 ms mono ở tốc độ mẫu thiết bị để giữ độ trễ thấp.
+        // Giữ bộ đệm tối đa ~240 ms mono và prefill ~40 ms trước khi phát để tránh xrun/lách tách.
         let max_ring_samples = ((dst_rate as usize) * 240 / 1000).max(2048);
+        let min_prefill_samples = ((dst_rate as usize) * 40 / 1000).max(320);
         let ring: Arc<Mutex<VecDeque<f32>>> =
             Arc::new(Mutex::new(VecDeque::with_capacity(max_ring_samples)));
+        let primed = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
         let alive_err = alive.clone();
-        let err_fn = move |_err: cpal::Error| {
+        let err_fn = move |err: cpal::Error| {
+            eprintln!("[audio] cpal playback stream error: {err}");
             alive_err.store(false, Ordering::Relaxed);
         };
 
         let ring_cb = ring.clone();
+        let primed_cb = primed.clone();
         let stream = match fmt {
             cpal::SampleFormat::F32 => device
                 .build_output_stream(
                     stream_cfg,
                     move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                        if !primed_cb.load(Ordering::Relaxed) {
+                            data.fill(0.0);
+                            return;
+                        }
                         if let Ok(mut q) = ring_cb.lock() {
                             for frame in data.chunks_mut(channels) {
-                                let s = q.pop_front().unwrap_or(0.0);
+                                let s = match q.pop_front() {
+                                    Some(v) => v,
+                                    None => {
+                                        primed_cb.store(false, Ordering::Relaxed);
+                                        0.0
+                                    }
+                                };
                                 frame.fill(s);
                             }
                         } else {
@@ -645,15 +810,24 @@ impl CpalPlayback {
                     err_fn,
                     None,
                 )
-                .ok()?,
+                .map_err(|e| format!("build_output_stream f32: {e}"))?,
             cpal::SampleFormat::I16 => device
                 .build_output_stream(
                     stream_cfg,
                     move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                        if !primed_cb.load(Ordering::Relaxed) {
+                            data.fill(0);
+                            return;
+                        }
                         if let Ok(mut q) = ring_cb.lock() {
                             for frame in data.chunks_mut(channels) {
-                                let s = (q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0) * 32767.0)
-                                    .round() as i16;
+                                let s = match q.pop_front() {
+                                    Some(v) => (v.clamp(-1.0, 1.0) * 32767.0).round() as i16,
+                                    None => {
+                                        primed_cb.store(false, Ordering::Relaxed);
+                                        0
+                                    }
+                                };
                                 frame.fill(s);
                             }
                         } else {
@@ -663,15 +837,27 @@ impl CpalPlayback {
                     err_fn,
                     None,
                 )
-                .ok()?,
+                .map_err(|e| format!("build_output_stream i16: {e}"))?,
             cpal::SampleFormat::U16 => device
                 .build_output_stream(
                     stream_cfg,
                     move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
+                        if !primed_cb.load(Ordering::Relaxed) {
+                            data.fill(32768);
+                            return;
+                        }
                         if let Ok(mut q) = ring_cb.lock() {
                             for frame in data.chunks_mut(channels) {
-                                let f = q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
-                                let s = ((f * 32767.0) + 32768.0).clamp(0.0, 65535.0) as u16;
+                                let s = match q.pop_front() {
+                                    Some(v) => {
+                                        let f = v.clamp(-1.0, 1.0);
+                                        ((f * 32767.0) + 32768.0).clamp(0.0, 65535.0) as u16
+                                    }
+                                    None => {
+                                        primed_cb.store(false, Ordering::Relaxed);
+                                        32768
+                                    }
+                                };
                                 frame.fill(s);
                             }
                         } else {
@@ -681,17 +867,83 @@ impl CpalPlayback {
                     err_fn,
                     None,
                 )
-                .ok()?,
-            _ => return None,
+                .map_err(|e| format!("build_output_stream u16: {e}"))?,
+            cpal::SampleFormat::I32 => device
+                .build_output_stream(
+                    stream_cfg,
+                    move |data: &mut [i32], _: &cpal::OutputCallbackInfo| {
+                        if !primed_cb.load(Ordering::Relaxed) {
+                            data.fill(0);
+                            return;
+                        }
+                        if let Ok(mut q) = ring_cb.lock() {
+                            for frame in data.chunks_mut(channels) {
+                                let s = match q.pop_front() {
+                                    Some(v) => {
+                                        (v.clamp(-1.0, 1.0) * 2_147_483_647.0).round() as i32
+                                    }
+                                    None => {
+                                        primed_cb.store(false, Ordering::Relaxed);
+                                        0
+                                    }
+                                };
+                                frame.fill(s);
+                            }
+                        } else {
+                            data.fill(0);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("build_output_stream i32: {e}"))?,
+            other => return Err(format!("unsupported output sample format: {other:?}")),
         };
-        stream.play().ok()?;
-        Some(Self {
+        stream
+            .play()
+            .map_err(|e| format!("output stream play: {e}"))?;
+        Ok(Self {
             _stream: stream,
             ring,
-            dst_rate,
+            resampler: Mutex::new(StreamingResampler::new(SAMPLE_RATE, dst_rate)),
             max_ring_samples,
+            min_prefill_samples,
+            primed,
             alive,
         })
+    }
+
+    fn open(dev_name_hint: &str) -> Option<Self> {
+        let trimmed = dev_name_hint.trim();
+        let is_explicit = !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("default");
+        if let Some(device) = find_cpal_output_device(dev_name_hint) {
+            match Self::open_device(&device) {
+                Ok(pb) => return Some(pb),
+                Err(err) => {
+                    let chosen = dev_name(&device, "output");
+                    eprintln!("[audio] không mở được loa '{chosen}' (hint='{trimmed}'): {err}");
+                }
+            }
+        }
+        if is_explicit {
+            let def = cpal::default_host().default_output_device()?;
+            match Self::open_device(&def) {
+                Ok(pb) => {
+                    eprintln!(
+                        "[audio] đã fallback về loa mặc định '{}'",
+                        dev_name(&def, "default")
+                    );
+                    return Some(pb);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[audio] fallback loa mặc định '{}' lỗi: {err}",
+                        dev_name(&def, "default")
+                    );
+                }
+            }
+        }
+        None
     }
 
     fn write_pcm_16k(&self, pcm: &[i16]) -> bool {
@@ -702,7 +954,11 @@ impl CpalPlayback {
             return true;
         }
         let mono_f32: Vec<f32> = pcm.iter().map(|&s| s as f32 / 32768.0).collect();
-        let out = resample_linear(&mono_f32, SAMPLE_RATE, self.dst_rate);
+        let out = if let Ok(mut rs) = self.resampler.lock() {
+            rs.process(&mono_f32)
+        } else {
+            return false;
+        };
         if let Ok(mut q) = self.ring.lock() {
             while q.len().saturating_add(out.len()) > self.max_ring_samples {
                 if q.pop_front().is_none() {
@@ -710,6 +966,9 @@ impl CpalPlayback {
                 }
             }
             q.extend(out);
+            if !self.primed.load(Ordering::Relaxed) && q.len() >= self.min_prefill_samples {
+                self.primed.store(true, Ordering::Relaxed);
+            }
             true
         } else {
             false
@@ -855,7 +1114,32 @@ impl AudioEngine {
                     {
                         let _ = &store;
                         let Some(cap) = CpalCapture::open(&dev) else {
-                            thread::sleep(Duration::from_millis(250));
+                            // Không có micro (hoặc bị từ chối quyền): vẫn phát Opus im lặng 50 pkt/s
+                            // trong ~2 giây trước khi thử mở lại để cuộc gọi chỉ nghe không bị ngắt.
+                            let mut closed = false;
+                            let mut next_tick = Instant::now() + Duration::from_millis(20);
+                            for _ in 0..100 {
+                                if stop.load(Ordering::Relaxed) || cap_reload.load(Ordering::Relaxed)
+                                {
+                                    break;
+                                }
+                                if let Ok(pkt) = enc.encode(&silence) {
+                                    if tx.send(pkt).is_err() {
+                                        closed = true;
+                                        break;
+                                    }
+                                }
+                                let now = Instant::now();
+                                if next_tick > now {
+                                    thread::sleep(next_tick - now);
+                                    next_tick += Duration::from_millis(20);
+                                } else {
+                                    next_tick = now + Duration::from_millis(20);
+                                }
+                            }
+                            if closed || stop.load(Ordering::Relaxed) {
+                                break;
+                            }
                             continue;
                         };
                         let mut closed = false;
@@ -893,6 +1177,8 @@ impl AudioEngine {
             let output_dev = output_dev.clone();
             let play_reload = play_reload.clone();
             thread::spawn(move || {
+                #[cfg(target_os = "windows")]
+                let _timer = HighResTimerGuard::new();
                 let mut dec = match OpusDecoder::new() {
                     Ok(d) => d,
                     Err(_) => return,
@@ -1659,6 +1945,8 @@ impl GroupAudioEngine {
             let output_dev = output_dev.clone();
             let play_reload = play_reload.clone();
             thread::spawn(move || {
+                #[cfg(target_os = "windows")]
+                let _timer = HighResTimerGuard::new();
                 let mut mixer = MultiStreamOpusMixer::new();
                 #[cfg(target_os = "linux")]
                 let open_sink = |store: &Mutex<Option<Child>>, dev: &str| -> Option<ChildStdin> {
@@ -1966,6 +2254,20 @@ fn dev_name(d: &cpal::Device, fallback: &str) -> String {
         .unwrap_or_else(|_| fallback.to_string())
 }
 
+/// Lấy tên thiết bị thu/phát mặc định của hệ thống qua `cpal`.
+pub fn default_device_names() -> (Option<String>, Option<String>) {
+    let host = cpal::default_host();
+    let input = host
+        .default_input_device()
+        .map(|d| dev_name(&d, ""))
+        .filter(|s| !s.is_empty());
+    let output = host
+        .default_output_device()
+        .map(|d| dev_name(&d, ""))
+        .filter(|s| !s.is_empty());
+    (input, output)
+}
+
 /// Liệt kê đầy đủ thiết bị input/output (ưu tiên thiết bị mặc định lên đầu, khử trùng theo tên).
 pub fn list_devices() -> Result<Vec<DeviceInfo>, AudioError> {
     let host = cpal::default_host();
@@ -2246,5 +2548,35 @@ mod tests {
             assert_eq!(f.len(), FRAME_SAMPLES);
             assert!(frame_rms(f) > 5_000, "phải giữ nguyên năng lượng sóng sin 440Hz");
         }
+    }
+
+    #[test]
+    fn streaming_resampler_16k_to_48k_continuous_without_drift() {
+        let mut rs = StreamingResampler::new(SAMPLE_RATE, 48_000);
+        let mut out_all = Vec::new();
+        for frame_idx in 0..3 {
+            let chunk: Vec<f32> = (0..FRAME_SAMPLES)
+                .map(|i| {
+                    let s_idx = frame_idx * FRAME_SAMPLES + i;
+                    (2.0 * std::f32::consts::PI * 440.0 * s_idx as f32 / SAMPLE_RATE as f32).sin()
+                        * 0.5
+                })
+                .collect();
+            out_all.extend(rs.process(&chunk));
+        }
+        assert!(
+            (2875..=2882).contains(&out_all.len()),
+            "3x20ms @16k -> 48k should be ~2880 samples (1-sample lookahead), got {}",
+            out_all.len()
+        );
+        // Check continuity across frame boundaries (true 440Hz @48k max step is ~0.029).
+        let max_step = out_all
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_step < 0.04,
+            "continuous 440Hz @48k must not have boundary click/step, max_step={max_step}"
+        );
     }
 }

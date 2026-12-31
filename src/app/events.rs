@@ -73,14 +73,13 @@ pub fn sync_summary(v: &Value) -> String {
 // Khởi động phiên & Event Pump
 // ---------------------------------------------------------------------------
 
-/// Khởi động bơm sự kiện realtime từ `api::take_events()` vào GPUI UI loop.
+/// Khởi động bơm sự kiện realtime đã gắn thẻ `(account_uid, event, payload)` từ `api::take_tagged_events()`.
 pub fn start_event_pump(store: Entity<AppStore>, cx: &mut App) {
-    let Some(mut rx) = api::take_events() else {
+    let Some(mut rx) = api::take_tagged_events() else {
         return;
     };
-    // Cầu nối qua tokio::sync::mpsc::unbounded_channel (executor-agnostic) để
-    // nhận sự kiện từ backend Tokio và xử lý trên luồng UI GPUI.
-    let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
+    let (bridge_tx, mut bridge_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(String, String, Value)>();
     spawn_bg(async move {
         while let Some(item) = rx.recv().await {
             if bridge_tx.send(item).is_err() {
@@ -90,7 +89,7 @@ pub fn start_event_pump(store: Entity<AppStore>, cx: &mut App) {
     });
 
     cx.spawn(async move |cx: &mut AsyncApp| {
-        while let Some((ev, payload)) = bridge_rx.recv().await {
+        while let Some((ev_uid, ev, payload)) = bridge_rx.recv().await {
             if ev == "system-event"
                 && payload.get("action").and_then(|x| x.as_str()) == Some("quit")
             {
@@ -103,11 +102,484 @@ pub fn start_event_pump(store: Entity<AppStore>, cx: &mut App) {
                 break;
             }
             cx.update(|cx| {
-                handle_event(&store, &ev, payload, cx);
+                handle_tagged_event(&store, &ev_uid, &ev, payload, cx);
             });
         }
     })
     .detach();
+}
+
+/// Điều phối sự kiện gắn thẻ tài khoản:
+/// - `ADD_ACCOUNT_TAG`: sự kiện từ luồng QR thêm tài khoản phụ (không ảnh hưởng tài khoản đang mở).
+/// - Tài khoản active hoặc rỗng: chuyển thẳng tới `handle_event`.
+/// - Tài khoản nền: tăng badge chưa đọc, bắn notification có tiền tố `[Tên tài khoản]`, hoặc gỡ nếu hết hạn.
+fn handle_tagged_event(
+    store: &Entity<AppStore>,
+    ev_uid: &str,
+    ev: &str,
+    payload: Value,
+    cx: &mut App,
+) {
+    if ev_uid == api::ADD_ACCOUNT_TAG {
+        handle_add_account_event(store, ev, payload, cx);
+        return;
+    }
+    let (logged_in, active_uid) = {
+        let s = store.read(cx);
+        (s.logged_in, s.my_uid.clone())
+    };
+    if ev_uid.is_empty() || !logged_in || ev_uid == active_uid {
+        handle_event(store, ev, payload, cx);
+        return;
+    }
+    match ev {
+        "chat-event" => {
+            if payload.get("type").and_then(|x| x.as_str()) != Some("message") {
+                return;
+            }
+            let m = api::message_from_event(&payload);
+            let from_me = payload.get("from").and_then(|v| v.as_str()) == Some("me")
+                || (!m.sender_uid.is_empty() && m.sender_uid == ev_uid);
+            if from_me {
+                return;
+            }
+            let tid = payload
+                .get("thread_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let payload_is_group = payload
+                .get("is_group")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let notif_info = store.update(cx, |s, cx| {
+                let (mut muted, mut tname, mut is_group) = (false, String::new(), payload_is_group);
+                if let Some(snap) = s.account_snapshots.get(ev_uid) {
+                    if let Some(t) = snap.threads.iter().find(|t| t.id == tid) {
+                        muted = t.muted;
+                        tname = t.name.clone();
+                        is_group = is_group || t.group;
+                    }
+                }
+                let mut acc_label = ev_uid.to_string();
+                if let Some(acc) = s.accounts.iter_mut().find(|a| a.uid == ev_uid) {
+                    if !muted {
+                        acc.unread = acc.unread.saturating_add(1);
+                    }
+                    if !acc.name.trim().is_empty() {
+                        acc_label = acc.name.clone();
+                    }
+                }
+                s.sync_unread_badge();
+                cx.notify();
+                (!muted).then_some((acc_label, tname, is_group))
+            });
+            if let Some((acc_label, tname, is_group)) = notif_info {
+                let shown_thread = if tname.trim().is_empty() {
+                    format!("[{acc_label}]")
+                } else {
+                    format!("[{acc_label}] {tname}")
+                };
+                system::notify_incoming(system::IncomingMessage {
+                    thread_id: format!("__acc__:{ev_uid}:{tid}"),
+                    thread_name: shown_thread,
+                    sender: m.sender.clone(),
+                    text: api::preview_text(&m),
+                    is_group,
+                    mine: false,
+                    muted: false,
+                });
+            }
+        }
+        "call-state" => {
+            if payload.get("state").and_then(|x| x.as_str()) == Some("incoming") {
+                let cid = payload
+                    .get("call_id")
+                    .map(|v| {
+                        v.as_u64()
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| v.as_str().unwrap_or("").to_string())
+                    })
+                    .unwrap_or_default();
+                let caller = payload
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("Zalo")
+                    .to_string();
+                let video = payload
+                    .get("video")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                let acc_label = store
+                    .read(cx)
+                    .accounts
+                    .iter()
+                    .find(|a| a.uid == ev_uid)
+                    .map(|a| a.name.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| ev_uid.to_string());
+                system::notification::notify_incoming_call(
+                    cid,
+                    format!("[{acc_label}] {caller}"),
+                    video,
+                    false,
+                );
+            }
+        }
+        "group-call-state" => {
+            if payload.get("state").and_then(|x| x.as_str()) == Some("incoming") {
+                let cid = json_id(payload.get("call_id"));
+                let caller = payload
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("Nhóm")
+                    .to_string();
+                let video = payload
+                    .get("video")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                let acc_label = store
+                    .read(cx)
+                    .accounts
+                    .iter()
+                    .find(|a| a.uid == ev_uid)
+                    .map(|a| a.name.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| ev_uid.to_string());
+                system::notification::notify_incoming_call(
+                    cid,
+                    format!("[{acc_label}] {caller}"),
+                    video,
+                    true,
+                );
+            }
+        }
+        "session-expired" => {
+            let _ = api::drop_expired_account(ev_uid);
+            let uid_s = ev_uid.to_string();
+            store.update(cx, |s, cx| {
+                let name = s
+                    .accounts
+                    .iter()
+                    .find(|a| a.uid == uid_s)
+                    .map(|a| a.name.clone())
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| uid_s.clone());
+                s.accounts.retain(|a| a.uid != uid_s);
+                s.account_snapshots.remove(&uid_s);
+                s.sync_unread_badge();
+                let msg = if s.lang().is_en() {
+                    format!("Account {name} session expired")
+                } else {
+                    format!("Phiên tài khoản {name} đã hết hạn")
+                };
+                s.show_toast(msg, true, cx);
+            });
+        }
+        _ => {}
+    }
+}
+
+fn handle_add_account_event(
+    store: &Entity<AppStore>,
+    ev: &str,
+    payload: Value,
+    cx: &mut App,
+) {
+    match ev {
+        "qr-status" | "qr-image" | "qr-scanned" | "qr-expired" | "qr-error" => {
+            let state = match ev {
+                "qr-scanned" => "scanned",
+                "qr-expired" => "expired",
+                "qr-error" => "error",
+                _ => payload.get("state").and_then(|x| x.as_str()).unwrap_or(""),
+            };
+            let retry = store.update(cx, |s, cx| {
+                if let Some(img) = payload
+                    .get("qr_image")
+                    .or_else(|| payload.get("image"))
+                    .and_then(|x| x.as_str())
+                    .filter(|x| !x.is_empty())
+                {
+                    s.add_qr_image = Some(img.to_string());
+                }
+                if let Some(n) = payload.get("name").and_then(|x| x.as_str()) {
+                    if !n.is_empty() {
+                        s.add_qr_name = n.to_string();
+                    }
+                }
+                if let Some(av) = payload.get("avatar").and_then(|x| x.as_str()) {
+                    if !av.is_empty() {
+                        s.add_qr_avatar = av.to_string();
+                    }
+                }
+                let lang = s.lang();
+                let mut should_retry = false;
+                match state {
+                    "waiting" => {
+                        s.add_qr_err = false;
+                        s.add_qr_busy = false;
+                        s.add_qr_msg = i18n::t(
+                            lang,
+                            "Quét mã bằng Zalo trên điện thoại",
+                            "Scan with Zalo on your phone",
+                        )
+                        .into();
+                    }
+                    "scanned" => {
+                        s.add_qr_msg = i18n::t(
+                            lang,
+                            "Đã quét, xác nhận trên điện thoại",
+                            "Scanned — confirm on your phone",
+                        )
+                        .into();
+                    }
+                    "confirmed" => {
+                        s.add_qr_msg = i18n::t(
+                            lang,
+                            "Đã xác nhận, đang đăng nhập…",
+                            "Confirmed, logging in…",
+                        )
+                        .into();
+                    }
+                    "expired" => {
+                        s.add_qr_image = None;
+                        s.add_qr_busy = false;
+                        s.add_qr_msg = i18n::t(
+                            lang,
+                            "Mã QR hết hạn, đang tạo mã mới…",
+                            "QR expired, refreshing…",
+                        )
+                        .into();
+                        should_retry = s.add_account_open;
+                    }
+                    "error" => {
+                        s.add_qr_image = None;
+                        s.add_qr_err = true;
+                        s.add_qr_busy = false;
+                        s.add_qr_msg = payload
+                            .get("message")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("Đăng nhập lỗi")
+                            .to_string();
+                    }
+                    _ => {}
+                }
+                cx.notify();
+                should_retry
+            });
+            if retry {
+                start_add_account_qr(store.clone(), cx);
+            }
+        }
+        "qr-done" | "logged-in" => {
+            let uid = payload
+                .get("uid")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if uid.is_empty() {
+                return;
+            }
+            if let Err(e) = api::promote_login_core_to_active(&uid) {
+                store.update(cx, |s, cx| {
+                    s.add_qr_err = true;
+                    s.add_qr_msg = e;
+                    cx.notify();
+                });
+                return;
+            }
+            clear_all_static_ui_caches();
+            let saved_packs = api::saved_packs();
+            let sticker_recent = api::recent_stickers();
+            store.update(cx, |s, cx| {
+                let qr_name = std::mem::take(&mut s.add_qr_name);
+                let qr_avatar = std::mem::take(&mut s.add_qr_avatar);
+                if s.logged_in && !s.my_uid.is_empty() && s.my_uid != uid {
+                    s.save_active_account_snapshot();
+                }
+                if !qr_name.is_empty() || !qr_avatar.is_empty() {
+                    api::update_account_meta(&uid, &qr_name, &qr_avatar);
+                }
+                if let Some(acc) = s.accounts.iter_mut().find(|a| a.uid == uid) {
+                    if !qr_name.is_empty() {
+                        acc.name = qr_name.clone();
+                    }
+                    if !qr_avatar.is_empty() {
+                        acc.avatar = qr_avatar.clone();
+                    }
+                } else {
+                    s.accounts.push(crate::app::store::AccountUiItem {
+                        uid: uid.clone(),
+                        name: qr_name.clone(),
+                        avatar: qr_avatar.clone(),
+                        unread: 0,
+                    });
+                }
+                s.add_account_open = false;
+                s.add_qr_image = None;
+                s.add_qr_msg.clear();
+                s.add_qr_err = false;
+                s.add_qr_busy = false;
+
+                s.reset_account_session_state();
+                s.saved_packs = saved_packs;
+                s.sticker_recent = sticker_recent;
+                s.my_uid = uid.clone();
+                s.account = format!("uid {uid}");
+                s.logged_in = true;
+                s.me = api::MeProfile {
+                    uid: uid.clone(),
+                    name: qr_name,
+                    avatar: qr_avatar,
+                    ..Default::default()
+                };
+                s.rail_tab = 0;
+                s.side_tab = 0;
+                s.sync_unread_badge();
+                let msg = i18n::t(
+                    s.lang(),
+                    "Đã thêm và chuyển sang tài khoản mới",
+                    "Added and switched to new account",
+                );
+                s.show_toast(msg, false, cx);
+                cx.emit(AppEvent::ComposerSetDraft(String::new()));
+                cx.notify();
+            });
+            load_emoji(store.clone(), cx);
+            load_me(store.clone(), cx);
+            chat_actions::load_threads(store.clone(), cx);
+        }
+        _ => {}
+    }
+}
+
+/// Mở luồng quét QR để thêm tài khoản Zalo thứ 2/3 song song.
+pub fn start_add_account_qr(store: Entity<AppStore>, cx: &mut App) {
+    let busy = store.update(cx, |s, cx| {
+        if s.add_qr_busy {
+            return true;
+        }
+        s.add_account_open = true;
+        s.add_qr_busy = true;
+        s.add_qr_err = false;
+        s.add_qr_image = None;
+        s.add_qr_name.clear();
+        s.add_qr_avatar.clear();
+        s.add_qr_msg = i18n::t(s.lang(), "Đang tạo mã QR…", "Generating QR code…").into();
+        cx.notify();
+        false
+    });
+    if busy {
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res = spawn_bg(api::add_account_qr_start())
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        store.update(cx, |s, cx| {
+            match res {
+                Ok(img) => {
+                    s.add_qr_image = Some(img);
+                    s.add_qr_msg = i18n::t(
+                        s.lang(),
+                        "Quét mã bằng Zalo trên điện thoại",
+                        "Scan with Zalo on your phone",
+                    )
+                    .into();
+                }
+                Err(e) => {
+                    s.add_qr_err = true;
+                    s.add_qr_msg = e;
+                }
+            }
+            s.add_qr_busy = false;
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// Huỷ và đóng modal thêm tài khoản phụ.
+pub fn cancel_add_account_qr(store: Entity<AppStore>, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        s.add_account_open = false;
+        s.add_qr_image = None;
+        s.add_qr_busy = false;
+        s.add_qr_err = false;
+        s.add_qr_msg.clear();
+        s.add_qr_name.clear();
+        s.add_qr_avatar.clear();
+        cx.notify();
+    });
+    spawn_bg(api::add_account_qr_cancel());
+}
+
+/// Chuyển tài khoản active tức thì (`0ms` nếu đã có snapshot trong RAM).
+pub fn switch_account(store: Entity<AppStore>, target_uid: String, cx: &mut App) {
+    let target = target_uid.trim().to_string();
+    if target.is_empty() {
+        return;
+    }
+    let cur_uid = store.read(cx).my_uid.clone();
+    if cur_uid == target {
+        return;
+    }
+    if let Err(e) = api::switch_active_account(&target) {
+        store.update(cx, |s, cx| s.show_toast(e, true, cx));
+        return;
+    }
+    clear_all_static_ui_caches();
+    let saved_packs = api::saved_packs();
+    let sticker_recent = api::recent_stickers();
+    let had_snapshot = store.update(cx, |s, cx| {
+        if s.logged_in && !s.my_uid.is_empty() {
+            s.save_active_account_snapshot();
+        }
+        s.close_overlay_modals();
+        let restored = s.restore_account_snapshot(&target);
+        if !restored {
+            let meta = s.accounts.iter().find(|a| a.uid == target).cloned();
+            s.reset_account_session_state();
+            s.saved_packs = saved_packs;
+            s.sticker_recent = sticker_recent;
+            s.me = api::MeProfile {
+                uid: target.clone(),
+                name: meta.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
+                avatar: meta.as_ref().map(|a| a.avatar.clone()).unwrap_or_default(),
+                ..Default::default()
+            };
+            s.rail_tab = 0;
+            s.side_tab = 0;
+        }
+        s.my_uid = target.clone();
+        s.account = format!("uid {target}");
+        s.logged_in = true;
+        s.session_gen = api::current_session_gen();
+        s.sync_unread_badge();
+        let draft = s.draft.clone();
+        cx.emit(AppEvent::ComposerSetDraft(draft));
+        cx.emit(AppEvent::ScrollChatBottom);
+        cx.notify();
+        restored
+    });
+
+    if had_snapshot {
+        load_me(store.clone(), cx);
+        chat_actions::load_threads(store, cx);
+    } else {
+        let store_h = store.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            chat_actions::hydrate_threads_local_instant_async(store_h.clone(), cx).await;
+            cx.update(|cx| {
+                load_emoji(store_h.clone(), cx);
+                load_me(store_h.clone(), cx);
+                chat_actions::load_threads(store_h, cx);
+            });
+        })
+        .detach();
+    }
 }
 
 /// Khởi động vòng làm mới hội thoại định kỳ 45s khi đã đăng nhập.
@@ -141,24 +613,25 @@ pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
 
     let boot_gen = store.read(cx).session_gen;
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let st = spawn_bg(api::restore())
+        let (active_opt, summaries) = spawn_bg(api::restore_all_accounts())
             .await
-            .unwrap_or_else(|_| serde_json::json!({ "logged_in": false }));
-        let logged_in = st
-            .get("logged_in")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
-        if logged_in {
-            let uid = st
-                .get("uid")
-                .and_then(|x| x.as_str())
-                .unwrap_or("?")
-                .to_string();
+            .unwrap_or((None, Vec::new()));
+        if let Some(uid) = active_opt {
+            let ui_accounts: Vec<crate::app::store::AccountUiItem> = summaries
+                .into_iter()
+                .map(|a| crate::app::store::AccountUiItem {
+                    uid: a.uid,
+                    name: a.name,
+                    avatar: a.avatar,
+                    unread: a.unread,
+                })
+                .collect();
             let accepted = store.update(cx, |s, cx| {
                 if s.session_gen != boot_gen && s.logged_in {
                     return false;
                 }
                 s.session_gen = s.session_gen.max(api::current_session_gen());
+                s.accounts = ui_accounts;
                 s.account = format!("uid {uid}");
                 s.my_uid = uid;
                 s.logged_in = true;
@@ -281,17 +754,31 @@ pub fn cancel_qr(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub fn logout_now(store: Entity<AppStore>, cx: &mut App) {
-    let wipe = store.update(cx, |s, cx| {
+    let (uid, wipe) = store.update(cx, |s, cx| {
         s.logout_confirm = false;
         cx.notify();
-        s.logout_wipe
+        (s.my_uid.clone(), s.logout_wipe)
     });
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let res = spawn_bg(async move { api::logout(wipe).await })
+        let uid_bg = uid.clone();
+        let res = spawn_bg(async move { api::logout_account(&uid_bg, wipe).await })
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
         match res {
-            Ok(()) => {
+            Ok(Some(next_uid)) => {
+                cx.update(|cx| {
+                    store.update(cx, |s, _| {
+                        s.accounts.retain(|a| a.uid != uid);
+                        s.account_snapshots.remove(&uid);
+                    });
+                    switch_account(store.clone(), next_uid, cx);
+                    store.update(cx, |s, cx| {
+                        let msg = i18n::t(s.lang(), "Đã đăng xuất tài khoản", "Account logged out");
+                        s.show_toast(msg, false, cx);
+                    });
+                });
+            }
+            Ok(None) => {
                 cx.update(|cx| {
                     reset_session(store.clone(), cx);
                     store.update(cx, |s, cx| {
@@ -315,6 +802,8 @@ pub fn reset_session(store: Entity<AppStore>, cx: &mut App) {
         s.logged_in = false;
         s.account.clear();
         s.my_uid.clear();
+        s.accounts.clear();
+        s.account_snapshots.clear();
         s.me = api::MeProfile::default();
         s.qr_image = None;
         s.qr_msg.clear();
@@ -478,28 +967,54 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
             });
         }
         "group-call-ended" => handle_group_call_ended(store, payload, cx),
-        "data-wiped" | "logged-out" => reset_session(store.clone(), cx),
+        "data-wiped" | "logged-out" => {
+            if store.read(cx).accounts.len() <= 1 {
+                reset_session(store.clone(), cx);
+            }
+        }
         "sync-progress" => handle_sync_progress(store, payload, cx),
         "sync-postprocess-done" => handle_post_sync_or_reconnect(store, false, cx),
         "ws-reconnected" | "ws_reconnected" => handle_post_sync_or_reconnect(store, true, cx),
         "session-expired" => {
-            reset_session(store.clone(), cx);
-            store.update(cx, |s, cx| {
-                let msg = i18n::t(
-                    s.lang(),
-                    "Phiên đã hết hạn, quét QR lại",
-                    "Session expired, please scan QR again",
-                );
-                s.show_toast(msg, true, cx);
-            });
-            let store_qr = store.clone();
-            cx.spawn(async move |cx: &mut AsyncApp| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(600))
-                    .await;
-                cx.update(|cx| start_qr(store_qr, cx));
-            })
-            .detach();
+            let cur_uid = store.read(cx).my_uid.clone();
+            let next_opt = if !cur_uid.is_empty() {
+                api::drop_expired_account(&cur_uid)
+            } else {
+                None
+            };
+            if let Some(next_uid) = next_opt {
+                store.update(cx, |s, _| {
+                    s.accounts.retain(|a| a.uid != cur_uid);
+                    s.account_snapshots.remove(&cur_uid);
+                });
+                switch_account(store.clone(), next_uid, cx);
+                store.update(cx, |s, cx| {
+                    let msg = i18n::t(
+                        s.lang(),
+                        "Phiên tài khoản vừa hết hạn — đã chuyển sang tài khoản khác",
+                        "Account session expired — switched to another account",
+                    );
+                    s.show_toast(msg, true, cx);
+                });
+            } else {
+                reset_session(store.clone(), cx);
+                store.update(cx, |s, cx| {
+                    let msg = i18n::t(
+                        s.lang(),
+                        "Phiên đã hết hạn, quét QR lại",
+                        "Session expired, please scan QR again",
+                    );
+                    s.show_toast(msg, true, cx);
+                });
+                let store_qr = store.clone();
+                cx.spawn(async move |cx: &mut AsyncApp| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(600))
+                        .await;
+                    cx.update(|cx| start_qr(store_qr, cx));
+                })
+                .detach();
+            }
         }
         "friends-changed" => {
             refresh_friends_silent(store.clone(), cx);
@@ -648,6 +1163,9 @@ fn handle_qr_done(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
         .get("auto_sync")
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
+    if !uid.is_empty() && uid != "?" {
+        let _ = api::promote_login_core_to_active(&uid);
+    }
     system::sound::stop_ringtone_loop();
     system::notification::close_incoming_call_notification();
     clear_all_static_ui_caches();
@@ -661,7 +1179,20 @@ fn handle_qr_done(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
         s.saved_packs = saved_packs;
         s.sticker_recent = sticker_recent;
         s.account = format!("uid {uid}");
-        s.my_uid = uid;
+        s.my_uid = uid.clone();
+        if !uid.is_empty() && uid != "?" {
+            if !s.accounts.iter().any(|a| a.uid == uid) {
+                s.accounts.push(crate::app::store::AccountUiItem {
+                    uid: uid.clone(),
+                    name: qr_name.clone(),
+                    avatar: qr_avatar.clone(),
+                    unread: 0,
+                });
+            }
+            if !qr_name.is_empty() || !qr_avatar.is_empty() {
+                api::update_account_meta(&uid, &qr_name, &qr_avatar);
+            }
+        }
         s.logged_in = true;
         s.qr_image = None;
         s.qr_msg.clear();
@@ -2068,13 +2599,38 @@ pub fn handle_system_event(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
             });
         }
         "open-thread" => {
-            let tid = payload
+            let raw_tid = payload
                 .get("thread_id")
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
+            if raw_tid.is_empty() {
+                return;
+            }
+            let (parsed_acc, tid) = if let Some(rest) = raw_tid.strip_prefix("__acc__:") {
+                if let Some((u, real_tid)) = rest.split_once(':') {
+                    (u.trim().to_string(), real_tid.to_string())
+                } else {
+                    (String::new(), raw_tid)
+                }
+            } else {
+                (String::new(), raw_tid)
+            };
             if tid.is_empty() {
                 return;
+            }
+            let acc_uid = if !parsed_acc.is_empty() {
+                parsed_acc
+            } else {
+                payload
+                    .get("account_uid")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
+            if !acc_uid.is_empty() && acc_uid != store.read(cx).my_uid {
+                switch_account(store.clone(), acc_uid, cx);
             }
             store.update(cx, |s, cx| {
                 s.close_overlay_modals();

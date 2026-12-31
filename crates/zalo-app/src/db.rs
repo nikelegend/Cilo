@@ -128,6 +128,7 @@ const PARTIAL_INDEX_DDLS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_messages_recalled_ts ON messages(ts DESC) WHERE msg_type IN ('chat.undo', 'recall')",
     "CREATE INDEX IF NOT EXISTS idx_messages_reactions_ts ON messages(ts DESC) WHERE reactions IS NOT NULL AND length(reactions) > 2",
     "CREATE INDEX IF NOT EXISTS idx_messages_at_mention_ts ON messages(ts DESC) WHERE instr(text, '@') > 0",
+    "CREATE INDEX IF NOT EXISTS idx_messages_starred_ts ON messages(ts DESC) WHERE starred = 1",
     "CREATE INDEX IF NOT EXISTS idx_messages_delete_notices ON messages(thread_id) WHERE msg_type = 'chat.delete'",
 ];
 
@@ -4436,6 +4437,138 @@ fn merge_call_content(old: &str, new: &str) -> String {
         Some(next == 1)
     }
 
+    /// Liệt kê các tin nhắn đã đánh dấu sao (`starred = 1`), hỗ trợ lọc theo hội thoại
+    /// và tìm kiếm không dấu tiếng Việt trên `text`, `sender`, `thread_name`.
+    pub fn list_starred_messages(
+        &self,
+        thread_id: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Vec<Value> {
+        let cap = limit.clamp(1, 500);
+        let q_fold = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(fold_vi_diacritics);
+        let fetch_limit = if q_fold.is_some() { 1000i64 } else { cap as i64 };
+        let tid_clean = thread_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let rows = self.with_read(|conn| {
+            let mut out = Vec::new();
+            let (sql, has_tid) = if tid_clean.is_some() {
+                (
+                    "SELECT m.thread_id, COALESCE(c.name, ''), COALESCE(c.avatar, ''), CASE WHEN c.conv_type = 'group' THEN 1 ELSE 0 END,
+                            COALESCE(m.msg_id, ''), COALESCE(m.cli_msg_id, ''), COALESCE(m.direction, ''),
+                            COALESCE(m.sender, ''), COALESCE(m.text, ''), COALESCE(m.ts, 0), COALESCE(m.msg_type, '')
+                     FROM messages m
+                     LEFT JOIN conversations c ON c.id = m.thread_id
+                     WHERE m.starred = 1 AND m.hidden = 0 AND m.trashed = 0 AND m.thread_id = ?1
+                     ORDER BY m.ts DESC, m.id DESC
+                     LIMIT ?2",
+                    true,
+                )
+            } else {
+                (
+                    "SELECT m.thread_id, COALESCE(c.name, ''), COALESCE(c.avatar, ''), CASE WHEN c.conv_type = 'group' THEN 1 ELSE 0 END,
+                            COALESCE(m.msg_id, ''), COALESCE(m.cli_msg_id, ''), COALESCE(m.direction, ''),
+                            COALESCE(m.sender, ''), COALESCE(m.text, ''), COALESCE(m.ts, 0), COALESCE(m.msg_type, '')
+                     FROM messages m
+                     LEFT JOIN conversations c ON c.id = m.thread_id
+                     WHERE m.starred = 1 AND m.hidden = 0 AND m.trashed = 0
+                     ORDER BY m.ts DESC, m.id DESC
+                     LIMIT ?1",
+                    false,
+                )
+            };
+            let Ok(mut stmt) = conn.prepare(sql) else {
+                return out;
+            };
+            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
+                Ok(serde_json::json!({
+                    "thread_id": r.get::<_, String>(0)?,
+                    "thread_name": r.get::<_, String>(1)?,
+                    "thread_avatar": r.get::<_, String>(2)?,
+                    "is_group": r.get::<_, i64>(3)? == 1,
+                    "msg_id": r.get::<_, String>(4)?,
+                    "cli_msg_id": r.get::<_, String>(5)?,
+                    "direction": r.get::<_, String>(6)?,
+                    "sender": r.get::<_, String>(7)?,
+                    "text": r.get::<_, String>(8)?,
+                    "ts": r.get::<_, i64>(9)?,
+                    "msg_type": r.get::<_, String>(10)?,
+                }))
+            };
+            let iter = if has_tid {
+                stmt.query_map(rusqlite::params![tid_clean.unwrap(), fetch_limit], map_row)
+            } else {
+                stmt.query_map(rusqlite::params![fetch_limit], map_row)
+            };
+            if let Ok(mapped) = iter {
+                for v in mapped.flatten() {
+                    if let Some(ref q) = q_fold {
+                        let txt = fold_vi_diacritics(v["text"].as_str().unwrap_or(""));
+                        let snd = fold_vi_diacritics(v["sender"].as_str().unwrap_or(""));
+                        let tnm = fold_vi_diacritics(v["thread_name"].as_str().unwrap_or(""));
+                        if !txt.contains(q) && !snd.contains(q) && !tnm.contains(q) {
+                            continue;
+                        }
+                    }
+                    out.push(v);
+                    if out.len() >= cap {
+                        break;
+                    }
+                }
+            }
+            out
+        });
+        rows.unwrap_or_default()
+    }
+
+    /// Xuất toàn bộ tin nhắn hiển thị của một hội thoại theo thứ tự thời gian tăng dần
+    /// (lọc bỏ tin ẩn/thùng rác, hỗ trợ khoảng ngày `from_ts..=to_ts`).
+    pub fn export_thread_messages(
+        &self,
+        thread_id: &str,
+        from_ts: Option<i64>,
+        to_ts: Option<i64>,
+    ) -> Vec<Value> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Vec::new();
+        }
+        let lo = from_ts.unwrap_or(i64::MIN);
+        let hi = to_ts.unwrap_or(i64::MAX);
+        self.with_read(|conn| {
+            let mut out = Vec::new();
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT COALESCE(direction, ''), COALESCE(sender, ''), COALESCE(text, ''),
+                        COALESCE(ts, 0), COALESCE(msg_type, ''), COALESCE(content, '')
+                 FROM messages
+                 WHERE thread_id = ?1 AND hidden = 0 AND trashed = 0
+                   AND ts >= ?2 AND ts <= ?3
+                 ORDER BY ts ASC, id ASC",
+            ) else {
+                return out;
+            };
+            if let Ok(rows) = stmt.query_map(rusqlite::params![tid, lo, hi], |r| {
+                Ok(serde_json::json!({
+                    "direction": r.get::<_, String>(0)?,
+                    "sender": r.get::<_, String>(1)?,
+                    "text": r.get::<_, String>(2)?,
+                    "ts": r.get::<_, i64>(3)?,
+                    "msg_type": r.get::<_, String>(4)?,
+                    "content": r.get::<_, String>(5)?,
+                }))
+            }) {
+                for v in rows.flatten() {
+                    out.push(v);
+                }
+            }
+            out
+        })
+        .unwrap_or_default()
+    }
+
     /// Đọc/ghi key-value vào bảng `settings` (dùng cho registry nhóm, ...).
     pub fn setting(&self, key: &str) -> Option<String> {
         self.with_read(|conn| {
@@ -7876,6 +8009,40 @@ mod tests {
         let hist = db.history("u1", Some(1_000_000), None, 10).expect("history");
         assert_eq!(hist.len(), 1);
         assert_eq!(hist[0]["starred"], serde_json::json!(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_starred_and_export_thread_messages_filter_properly() {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("zalo-star-exp-{}-{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).expect("open db");
+        db.cache_message("t1", "them", "Lan", "Địa chỉ giao hàng 123", 1_000, Some("m1"), Some("c1"), "chat.text", "");
+        db.cache_message("t1", "me", "", "Đã nhận nha", 2_000, Some("m2"), Some("c2"), "chat.text", "");
+        db.cache_message("t2", "them", "Minh", "Số tài khoản 999", 3_000, Some("m3"), Some("c3"), "chat.text", "");
+        assert_eq!(db.toggle_starred("t1", 1_000, "Địa chỉ giao hàng 123"), Some(true));
+        assert_eq!(db.toggle_starred("t2", 3_000, "Số tài khoản 999"), Some(true));
+
+        let all = db.list_starred_messages(None, None, 50);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0]["thread_id"], "t2");
+
+        let by_vi = db.list_starred_messages(None, Some("dia chi"), 50);
+        assert_eq!(by_vi.len(), 1);
+        assert_eq!(by_vi[0]["thread_id"], "t1");
+
+        let by_tid = db.list_starred_messages(Some("t1"), None, 50);
+        assert_eq!(by_tid.len(), 1);
+
+        let exp_all = db.export_thread_messages("t1", None, None);
+        assert_eq!(exp_all.len(), 2);
+        assert_eq!(exp_all[0]["ts"], 1_000);
+        assert_eq!(exp_all[1]["ts"], 2_000);
+
+        let exp_range = db.export_thread_messages("t1", Some(1_500), Some(2_500));
+        assert_eq!(exp_range.len(), 1);
+        assert_eq!(exp_range[0]["text"], "Đã nhận nha");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

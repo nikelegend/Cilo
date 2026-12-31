@@ -720,6 +720,9 @@ pub fn play(file: &Path) {
 pub fn play_notification_sound() {
     let dir = sounds_dir();
     let cfg = window_state::settings();
+    if cfg.is_dnd_active_now() {
+        return;
+    }
     if let Some(file) = resolve_notification_sound(&dir, &cfg) {
         play(&file);
     }

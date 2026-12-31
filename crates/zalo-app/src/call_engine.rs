@@ -50,6 +50,7 @@ enum Cmd {
         portal: Option<crate::screen_portal::PortalCastSession>,
     },
     ScreenShareStop,
+    RestartCamera,
     SetDevice {
         input: Option<String>,
         output: Option<String>,
@@ -158,6 +159,18 @@ impl CallManager {
         };
         if let Some(call) = cur.as_ref() {
             let _ = call.cmd.send(Cmd::ScreenShareStop);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn restart_camera(&self) -> bool {
+        let Ok(cur) = self.current.lock() else {
+            return false;
+        };
+        if let Some(call) = cur.as_ref() {
+            let _ = call.cmd.send(Cmd::RestartCamera);
             true
         } else {
             false
@@ -683,6 +696,32 @@ pub(crate) fn event_is_video(d: &Value) -> bool {
 }
 
 /// Tìm chuỗi không rỗng theo tập khóa đệ quy qua cả object lồng và chuỗi JSON (`extendData`/`extraData`).
+pub(crate) fn should_ignore_orphan_ring_ring(
+    act: &str,
+    has_existing_incoming: bool,
+    session: &str,
+    servers: &[String],
+) -> bool {
+    act == "ring_ring" && !has_existing_incoming && session.trim().is_empty() && servers.is_empty()
+}
+
+pub(crate) fn resolve_camera_pref_from_list(
+    pref: &str,
+    devices: &[crate::call_video::VideoDeviceInfo],
+) -> Option<String> {
+    let trimmed = pref.trim();
+    if trimmed.is_empty() || trimmed.starts_with("/dev/") {
+        return None;
+    }
+    if devices.is_empty() {
+        return Some(trimmed.to_string());
+    }
+    devices
+        .iter()
+        .find(|d| d.path == trimmed || d.label.eq_ignore_ascii_case(trimmed))
+        .map(|d| d.path.clone())
+}
+
 fn find_str_rec(root: &Value, keys: &[&str]) -> String {
     fn walk(v: &Value, keys: &[&str]) -> Option<String> {
         match v {
@@ -900,6 +939,23 @@ pub fn handle_ws_event(core: &AppCore, v: &Value) {
                         p2p.push(a);
                     }
                 }
+                let new_session = ev
+                    .data
+                    .get("session")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| ev.str_param("session"))
+                    .or_else(|| ev.str_param("sessId"))
+                    .unwrap_or_default()
+                    .to_string();
+                if should_ignore_orphan_ring_ring(&ev.act, was_ringing, &new_session, &servers) {
+                    log(
+                        core,
+                        format!(
+                            "bỏ qua ring_ring không kèm session/relay cho cid={cid} (cuộc gọi đi từ thiết bị khác)"
+                        ),
+                    );
+                    continue;
+                }
                 let peer_short = ev.uid_from.parse::<u32>().unwrap_or_else(|_| {
                     extract_short_uid_recursive(&ev.data, &["uidFrom", "callerId", "fromId"])
                 });
@@ -922,14 +978,6 @@ pub fn handle_ws_event(core: &AppCore, v: &Value) {
                 }
                 let caller_name = extract_str_field(&ev.data, &["Dname", "dName", "callerName", "displayName"]);
                 let caller_avatar = extract_str_field(&ev.data, &["avatar", "callerAvatar", "avt"]);
-                let new_session = ev
-                    .data
-                    .get("session")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| ev.str_param("session"))
-                    .or_else(|| ev.str_param("sessId"))
-                    .unwrap_or_default()
-                    .to_string();
                 let session = match already.as_ref() {
                     Some(prev) if prev.session.len() > new_session.len() => prev.session.clone(),
                     _ => new_session,
@@ -1328,6 +1376,10 @@ pub fn set_camera(core: &AppCore, on: bool) -> bool {
     core.call.set_camera(on)
 }
 
+pub fn restart_camera_if_on(core: &AppCore) -> bool {
+    core.call.restart_camera()
+}
+
 /// Bật/tắt chia sẻ màn hình trong cuộc gọi 1:1:
 /// - Bật: mở hộp chọn màn hình/cửa sổ qua xdg-desktop-portal ScreenCast (`zbus` + PipeWire/GStreamer,
 ///   fallback `ffmpeg x11grab` trên X11), tạm dừng webcam (nhớ trạng thái cũ), tự nâng cấp cuộc gọi
@@ -1523,8 +1575,17 @@ pub fn preferred_camera_device(data_dir: &std::path::Path) -> String {
         }
     }
     let prefs = load_device_prefs(data_dir);
-    if !prefs.camera.trim().is_empty() && std::path::Path::new(prefs.camera.trim()).exists() {
-        return prefs.camera.trim().to_string();
+    let pref = prefs.camera.trim();
+    #[cfg(target_os = "linux")]
+    if !pref.is_empty() && std::path::Path::new(pref).exists() {
+        return pref.to_string();
+    }
+    #[cfg(not(target_os = "linux"))]
+    if !pref.is_empty() && !pref.starts_with("/dev/") {
+        let devs = crate::call_video::list_video_devices();
+        if let Some(matched) = resolve_camera_pref_from_list(pref, &devs) {
+            return matched;
+        }
     }
     crate::call_video::camera_device()
 }
@@ -1570,16 +1631,22 @@ fn pactl_default_device(arg: &str) -> Option<String> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn pactl_default_device(_arg: &str) -> Option<String> {
-    None
-}
-
-/// Lấy cặp `(mic, speaker)` mặc định hệ thống (ưu tiên `pactl get-default-source/sink`, fallback `"default"`).
+/// Lấy cặp `(mic, speaker)` mặc định hệ thống (Linux: `pactl get-default-source/sink`; Windows/macOS: `cpal`).
 pub fn system_default_audio_devices() -> (String, String) {
-    let mic = pactl_default_device("get-default-source").unwrap_or_else(|| "default".to_string());
-    let spk = pactl_default_device("get-default-sink").unwrap_or_else(|| "default".to_string());
-    (mic, spk)
+    #[cfg(target_os = "linux")]
+    {
+        let mic = pactl_default_device("get-default-source").unwrap_or_else(|| "default".to_string());
+        let spk = pactl_default_device("get-default-sink").unwrap_or_else(|| "default".to_string());
+        (mic, spk)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (mic, spk) = zalo_media::audio::default_device_names();
+        (
+            mic.unwrap_or_else(|| "default".to_string()),
+            spk.unwrap_or_else(|| "default".to_string()),
+        )
+    }
 }
 
 /// Lấy cặp `(mic, speaker)` ưu tiên: cấu hình người dùng đã chọn trong `zcall-devices.json`,
@@ -3193,6 +3260,23 @@ async fn media_loop(
                             }));
                         }
                     }
+                    Some(Cmd::RestartCamera) => {
+                        if cam_on && !sharing_screen {
+                            if let Some(cs) = cam_stop.take() {
+                                cs.store(true, Ordering::Relaxed);
+                            }
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            let cs = Arc::new(AtomicBool::new(false));
+                            call_video::start_capture_with_preview(
+                                core.clone(),
+                                call_id,
+                                transport.clone(),
+                                cs.clone(),
+                                20,
+                            );
+                            cam_stop = Some(cs);
+                        }
+                    }
                     Some(Cmd::SetDevice { input, output }) => {
                         if let Some(inp) = input {
                             audio.set_input_device(&inp);
@@ -3513,5 +3597,56 @@ mod tests {
         assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::ScreenShareStop)));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_ring_ring_without_session_or_relays_is_ignored() {
+        assert!(should_ignore_orphan_ring_ring("ring_ring", false, "", &[]));
+        assert!(!should_ignore_orphan_ring_ring("request", false, "", &[]));
+        assert!(!should_ignore_orphan_ring_ring("ring_ring", true, "", &[]));
+        assert!(!should_ignore_orphan_ring_ring("ring_ring", false, "sess_abc", &[]));
+        assert!(!should_ignore_orphan_ring_ring(
+            "ring_ring",
+            false,
+            "",
+            &["171.244.128.53:4200".to_string()]
+        ));
+    }
+
+    #[test]
+    fn resolve_camera_pref_supports_windows_dshow_and_macos_avfoundation() {
+        use crate::call_video::VideoDeviceInfo;
+        let win_list = vec![
+            VideoDeviceInfo {
+                path: "video=HD Pro Webcam C920".into(),
+                label: "HD Pro Webcam C920".into(),
+                is_ir: false,
+            },
+            VideoDeviceInfo {
+                path: "video=Integrated Camera".into(),
+                label: "Integrated Camera".into(),
+                is_ir: false,
+            },
+        ];
+        assert_eq!(
+            resolve_camera_pref_from_list("video=HD Pro Webcam C920", &win_list).as_deref(),
+            Some("video=HD Pro Webcam C920")
+        );
+        assert_eq!(
+            resolve_camera_pref_from_list("hd pro webcam c920", &win_list).as_deref(),
+            Some("video=HD Pro Webcam C920")
+        );
+        assert_eq!(
+            resolve_camera_pref_from_list("video=Removed Webcam", &win_list),
+            None
+        );
+        assert_eq!(
+            resolve_camera_pref_from_list("/dev/video0", &win_list),
+            None
+        );
+        assert_eq!(
+            resolve_camera_pref_from_list("0:none", &[]).as_deref(),
+            Some("0:none")
+        );
     }
 }

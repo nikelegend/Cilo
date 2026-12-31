@@ -1,6 +1,8 @@
 //! Root GPUI Shell và điều phối toàn bộ giao diện Cilo (3-pane + Login + Overlays + Cửa sổ cuộc gọi).
 
 pub mod active_call_window;
+pub mod add_account;
+pub mod app_lock;
 pub mod bubbles;
 pub mod call;
 pub mod call_window;
@@ -8,6 +10,7 @@ pub mod chat;
 pub mod common;
 pub mod composer;
 pub mod contacts;
+pub mod export_modal;
 pub mod features;
 pub mod icons;
 pub mod info;
@@ -18,12 +21,14 @@ pub mod menu;
 pub mod modals;
 pub mod picker;
 pub mod profile;
+pub mod quick_switcher;
 pub mod rail;
 pub mod reaction;
 pub mod rich;
 pub mod rows;
 pub mod settings;
 pub mod sidebar;
+pub mod starred;
 pub mod contact_manager;
 pub mod storage_modal;
 pub mod theme;
@@ -34,7 +39,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt as _, BoxShadow, MouseButton, div, ease_out_quint, point, px, size,
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, Styled, Subscription, Window,
+    KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
 };
 
 use crate::app::{chat_actions, AppEvent, AppStore};
@@ -65,6 +70,11 @@ pub struct RootShell {
     settings_modal: Entity<settings::SettingsModalView>,
     storage_modal: Entity<storage_modal::StorageModalView>,
     contact_manager: Entity<contact_manager::ContactManagerModalView>,
+    quick_switcher: Entity<quick_switcher::QuickSwitcherModalView>,
+    starred_modal: Entity<starred::StarredModalView>,
+    export_modal: Entity<export_modal::ExportChatModalView>,
+    add_account_modal: Entity<add_account::AddAccountModalView>,
+    app_lock: Entity<app_lock::AppLockOverlayView>,
     lightbox: Entity<lightbox::LightboxView>,
     modals: Entity<modals::GlobalModalsView>,
     pending_geom: Option<(f64, f64, bool)>,
@@ -107,15 +117,162 @@ impl RootShell {
             cx.new(|cx| storage_modal::StorageModalView::new(store.clone(), window, cx));
         let contact_manager =
             cx.new(|cx| contact_manager::ContactManagerModalView::new(store.clone(), window, cx));
+        let quick_switcher =
+            cx.new(|cx| quick_switcher::QuickSwitcherModalView::new(store.clone(), window, cx));
+        let starred_modal =
+            cx.new(|cx| starred::StarredModalView::new(store.clone(), window, cx));
+        let export_modal =
+            cx.new(|cx| export_modal::ExportChatModalView::new(store.clone(), window, cx));
+        let add_account_modal =
+            cx.new(|cx| add_account::AddAccountModalView::new(store.clone(), window, cx));
+        let app_lock = cx.new(|cx| app_lock::AppLockOverlayView::new(store.clone(), window, cx));
         let lightbox = cx.new(|cx| lightbox::LightboxView::new(store.clone(), cx));
         let modals = cx.new(|cx| modals::GlobalModalsView::new(store.clone(), window, cx));
 
         let mut subs = Vec::new();
+        // Bắt phím tắt toàn cục TRƯỚC tầng KeyBinding của TextareaState/InputState
+        // (Ctrl+K, Ctrl+L, Ctrl+Alt+S, Ctrl+Alt+A) và chặn phím khi đang khoá ứng dụng.
+        let store_keys = store.clone();
+        let qs_for_keys = quick_switcher.clone();
+        subs.push(cx.intercept_keystrokes(move |ev, window, cx| {
+            let mods = &ev.keystroke.modifiers;
+            let ctrl = mods.control || mods.platform;
+            let key = ev.keystroke.key.as_str();
+
+            let (logged_in, locked, has_pin, active_ok, stale_activity) = {
+                let s = store_keys.read(cx);
+                (
+                    s.logged_in,
+                    s.app_locked,
+                    !s.shell_settings.app_lock_pin_hash.is_empty(),
+                    s.active.is_some(),
+                    s.last_activity.elapsed() >= Duration::from_secs(5),
+                )
+            };
+            if !logged_in {
+                return;
+            }
+            if locked {
+                if ctrl || key.eq_ignore_ascii_case("escape") {
+                    if !(key.eq_ignore_ascii_case("a")
+                        || key.eq_ignore_ascii_case("c")
+                        || key.eq_ignore_ascii_case("v")
+                        || key.eq_ignore_ascii_case("x")
+                        || key.eq_ignore_ascii_case("z"))
+                    {
+                        cx.stop_propagation();
+                    }
+                }
+                return;
+            }
+            if stale_activity {
+                store_keys.update(cx, |s, _| s.note_user_activity());
+            }
+
+            if ctrl && !mods.alt && !mods.shift && key.len() == 1 {
+                if let Some(ch) = key.chars().next() {
+                    if ('1'..='9').contains(&ch) {
+                        let idx = (ch as u8 - b'1') as usize;
+                        let target_uid = {
+                            let s = store_keys.read(cx);
+                            (s.accounts.len() > 1)
+                                .then(|| s.accounts.get(idx).map(|a| a.uid.clone()))
+                                .flatten()
+                        };
+                        if let Some(uid) = target_uid {
+                            cx.stop_propagation();
+                            crate::app::events::switch_account(store_keys.clone(), uid, cx);
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if ctrl && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("k") {
+                let open_next = store_keys.update(cx, |s, cx| {
+                    s.close_popovers();
+                    s.quick_switcher_open = !s.quick_switcher_open;
+                    let now_open = s.quick_switcher_open;
+                    cx.notify();
+                    now_open
+                });
+                if open_next {
+                    qs_for_keys.update(cx, |v, cx| v.focus_and_reset(window, cx));
+                }
+                cx.stop_propagation();
+                return;
+            }
+
+            if ctrl && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("l") {
+                store_keys.update(cx, |s, cx| {
+                    if has_pin {
+                        s.set_app_locked(true);
+                    } else {
+                        s.settings_target_tab = Some(1);
+                        s.settings_open = true;
+                        let msg = crate::i18n::t(
+                            s.lang(),
+                            "Hãy đặt mã PIN khoá ứng dụng trước khi dùng Ctrl+L",
+                            "Set an App Lock PIN before using Ctrl+L",
+                        );
+                        s.show_toast(msg, false, cx);
+                    }
+                    cx.notify();
+                });
+                cx.stop_propagation();
+                return;
+            }
+
+            if ctrl && mods.alt && !mods.shift && active_ok {
+                if key.eq_ignore_ascii_case("s") {
+                    cx.stop_propagation();
+                    chat_actions::capture_screenshot_now(
+                        store_keys.clone(),
+                        true,
+                        Some(window),
+                        cx,
+                    );
+                } else if key.eq_ignore_ascii_case("a") {
+                    cx.stop_propagation();
+                    chat_actions::capture_screenshot_now(
+                        store_keys.clone(),
+                        false,
+                        Some(window),
+                        cx,
+                    );
+                }
+            }
+        }));
+
+        // Timer kiểm tra tự khoá ứng dụng khi người dùng không thao tác (mỗi 30s).
+        let store_idle = store.clone();
+        cx.spawn(async move |_weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(30))
+                    .await;
+                let _ = cx.update(|cx| {
+                    store_idle.update(cx, |s, cx| {
+                        let idle_mins = s.shell_settings.app_lock_idle_mins;
+                        if s.logged_in
+                            && !s.app_locked
+                            && idle_mins > 0
+                            && !s.shell_settings.app_lock_pin_hash.is_empty()
+                            && s.last_activity.elapsed() >= Duration::from_secs(idle_mins as u64 * 60)
+                        {
+                            s.set_app_locked(true);
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+        })
+        .detach();
         subs.push(cx.observe_window_activation(window, |_this, window, _cx| {
             system::SystemManager::set_window_focused(window.is_window_active());
         }));
         subs.push(cx.observe(&store, |this, _, cx| {
-            let unread = this.store.read(cx).unread_total();
+            let unread = this.store.read(cx).total_unread_all_accounts();
             if unread != this.last_title_unread {
                 this.last_title_unread = unread;
                 system::SystemManager::set_unread(unread);
@@ -222,6 +379,11 @@ impl RootShell {
             settings_modal,
             storage_modal,
             contact_manager,
+            quick_switcher,
+            starred_modal,
+            export_modal,
+            add_account_modal,
+            app_lock,
             lightbox,
             modals,
             pending_geom: None,
@@ -268,6 +430,11 @@ impl RootShell {
                     || s.sync_open
                     || s.storage_modal_open
                     || s.contact_manager_open.is_some()
+                    || s.quick_switcher_open
+                    || s.dnd_popover_open
+                    || s.starred_open
+                    || s.export_modal.is_some()
+                    || s.add_account_open
                     || s.profile_modal_open
                     || s.person_card.is_some()
                     || s.group_popup_open
@@ -368,17 +535,22 @@ impl RootShell {
         }
 
         if ctrl_or_cmd && key.eq_ignore_ascii_case("k") {
-            if self.store.read(cx).logged_in {
-                self.store.update(cx, |s, cx| {
-                    s.rail_tab = 0;
-                    s.search_open = true;
-                    if s.compact_layout {
-                        s.compact_sidebar_open = true;
-                        s.show_info = false;
-                        s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
-                    }
+            let open_next = {
+                let s = self.store.read(cx);
+                s.logged_in && !s.app_locked
+            };
+            if open_next {
+                let now_open = self.store.update(cx, |s, cx| {
+                    s.close_popovers();
+                    s.quick_switcher_open = !s.quick_switcher_open;
+                    let o = s.quick_switcher_open;
                     cx.notify();
+                    o
                 });
+                if now_open {
+                    self.quick_switcher
+                        .update(cx, |v, cx| v.focus_and_reset(window, cx));
+                }
                 cx.stop_propagation();
             }
             return;
@@ -438,7 +610,9 @@ impl Render for RootShell {
             sidebar_drawer_gen, info_drawer_gen, sticker_open, toast, toast_error,
             person_card, group_popup_open, create_group_open, invite_group_open,
             group_call_pick_open, group_call_invite_open, profile_modal_open,
-            settings_open, sync_open, storage_modal_open, contact_manager_open, lightbox_open) = {
+            settings_open, sync_open, storage_modal_open, contact_manager_open,
+            quick_switcher_open, dnd_popover_open, starred_open, export_modal_open,
+            add_account_open, app_locked, lightbox_open, lang) = {
             let s = self.store.read(cx);
             (
                 s.logged_in,
@@ -464,7 +638,14 @@ impl Render for RootShell {
                 s.sync_open,
                 s.storage_modal_open,
                 s.contact_manager_open.is_some(),
+                s.quick_switcher_open,
+                s.dnd_popover_open,
+                s.starred_open,
+                s.export_modal.is_some(),
+                s.add_account_open,
+                s.app_locked,
                 s.lightbox.is_some(),
+                s.lang(),
             )
         };
 
@@ -549,9 +730,30 @@ impl Render for RootShell {
 
         let call_bar = call::render_call_bar(&self.store, window, cx);
 
+        let st_activity = self.store.clone();
         let mut root = div()
             .id("cilo-root-shell")
             .track_focus(&self.focus_handle)
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                let (stale, close_dnd) = {
+                    let s = st_activity.read(cx);
+                    (
+                        s.last_activity.elapsed() >= Duration::from_secs(5),
+                        s.dnd_popover_open,
+                    )
+                };
+                if stale || close_dnd {
+                    st_activity.update(cx, |s, cx| {
+                        if stale && !s.app_locked {
+                            s.note_user_activity();
+                        }
+                        if close_dnd {
+                            s.dnd_popover_open = false;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
             .on_key_down(cx.listener(Self::on_key_down))
             .relative()
             .flex()
@@ -815,9 +1017,179 @@ impl Render for RootShell {
             root = root.child(gpui::deferred(lightbox::render_lightbox(&self.lightbox)).with_priority(55));
         }
 
+        // --- Popover chọn nhanh Không làm phiền (DND, deferred 55) ---
+        if dnd_popover_open && !app_locked {
+            let st_dnd_1h = self.store.clone();
+            let st_dnd_4h = self.store.clone();
+            let st_dnd_7 = self.store.clone();
+            let st_dnd_off = self.store.clone();
+            let st_dnd_cfg = self.store.clone();
+            let dnd_active = self.store.read(cx).shell_settings.is_dnd_active_now();
+            let pop_row = |id: &'static str,
+                           label: &'static str,
+                           on_click: Box<dyn Fn(&mut Window, &mut App) + 'static>| {
+                div()
+                    .id(id)
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .text_size(px(12.5))
+                    .text_color(pal.text)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface2))
+                    .on_click(move |_, w, cx| {
+                        cx.stop_propagation();
+                        on_click(w, cx);
+                    })
+                    .child(label)
+            };
+            let pop = div()
+                .id("dnd-popover")
+                .absolute()
+                .left(px(72.0))
+                .bottom(px(120.0))
+                .w(px(210.0))
+                .p(px(8.0))
+                .rounded(px(12.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(pal.border_strong)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .text_size(px(11.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(pal.muted)
+                        .child(crate::i18n::t(
+                            lang,
+                            "Không làm phiền (DND)",
+                            "Do Not Disturb",
+                        )),
+                )
+                .child(pop_row(
+                    "dnd-pop-1h",
+                    crate::i18n::t(lang, "Tạm tắt 1 giờ", "Mute for 1 hour"),
+                    Box::new(move |w, cx| {
+                        let until = system::unix_ms() + 3_600_000;
+                        settings::apply_shell_patch(
+                            &st_dnd_1h,
+                            serde_json::json!({ "dnd_until_ms": until }),
+                            Some(w),
+                            cx,
+                        );
+                        st_dnd_1h.update(cx, |s, cx| {
+                            s.dnd_popover_open = false;
+                            cx.notify();
+                        });
+                    }),
+                ))
+                .child(pop_row(
+                    "dnd-pop-4h",
+                    crate::i18n::t(lang, "Tạm tắt 4 giờ", "Mute for 4 hours"),
+                    Box::new(move |w, cx| {
+                        let until = system::unix_ms() + 4 * 3_600_000;
+                        settings::apply_shell_patch(
+                            &st_dnd_4h,
+                            serde_json::json!({ "dnd_until_ms": until }),
+                            Some(w),
+                            cx,
+                        );
+                        st_dnd_4h.update(cx, |s, cx| {
+                            s.dnd_popover_open = false;
+                            cx.notify();
+                        });
+                    }),
+                ))
+                .child(pop_row(
+                    "dnd-pop-7am",
+                    crate::i18n::t(lang, "Đến 07:00 sáng mai", "Until 07:00 AM"),
+                    Box::new(move |w, cx| {
+                        let now_ms = system::unix_ms();
+                        let until = system::window_state::ShellSettings::next_morning_7am_ms(
+                            now_ms,
+                            system::window_state::ShellSettings::current_local_minute(),
+                        );
+                        settings::apply_shell_patch(
+                            &st_dnd_7,
+                            serde_json::json!({ "dnd_until_ms": until }),
+                            Some(w),
+                            cx,
+                        );
+                        st_dnd_7.update(cx, |s, cx| {
+                            s.dnd_popover_open = false;
+                            cx.notify();
+                        });
+                    }),
+                ))
+                .when(dnd_active, |d| {
+                    d.child(pop_row(
+                        "dnd-pop-off",
+                        crate::i18n::t(lang, "Bật lại thông báo ngay", "Turn off DND"),
+                        Box::new(move |w, cx| {
+                            settings::apply_shell_patch(
+                                &st_dnd_off,
+                                serde_json::json!({ "dnd_until_ms": 0, "dnd_schedule_enabled": false }),
+                                Some(w),
+                                cx,
+                            );
+                            st_dnd_off.update(cx, |s, cx| {
+                                s.dnd_popover_open = false;
+                                cx.notify();
+                            });
+                        }),
+                    ))
+                })
+                .child(div().h(px(1.0)).my(px(3.0)).bg(pal.border))
+                .child(pop_row(
+                    "dnd-pop-sched",
+                    crate::i18n::t(lang, "Đặt lịch yên lặng…", "Quiet hours schedule…"),
+                    Box::new(move |_, cx| {
+                        st_dnd_cfg.update(cx, |s, cx| {
+                            s.dnd_popover_open = false;
+                            s.settings_target_tab = Some(0);
+                            s.settings_open = true;
+                            cx.notify();
+                        });
+                    }),
+                ));
+            root = root.child(gpui::deferred(pop).with_priority(55));
+        }
+
+        // --- Quick Switcher (Ctrl+K, deferred 60) ---
+        if quick_switcher_open && !app_locked {
+            root = root.child(gpui::deferred(self.quick_switcher.clone()).with_priority(60));
+        }
+
+        // --- Starred Messages Browser (deferred 62) ---
+        if starred_open && !app_locked {
+            root = root.child(gpui::deferred(self.starred_modal.clone()).with_priority(62));
+        }
+
+        // --- Export Chat History Modal (deferred 63) ---
+        if export_modal_open && !app_locked {
+            root = root.child(gpui::deferred(self.export_modal.clone()).with_priority(63));
+        }
+
+        // --- Add Account QR Modal (deferred 65) ---
+        if add_account_open && !app_locked {
+            root = root.child(gpui::deferred(self.add_account_modal.clone()).with_priority(65));
+        }
+
         // --- Toast thông báo ---
-        if !toast.is_empty() {
+        if !toast.is_empty() && !app_locked {
             root = root.child(gpui::deferred(common::toast_banner(&toast, toast_error, pal)).with_priority(75));
+        }
+
+        // --- Màn hình khoá ứng dụng PIN (ưu tiên cao nhất deferred 90, che kín mọi nội dung) ---
+        if app_locked {
+            root = root.child(gpui::deferred(self.app_lock.clone()).with_priority(90));
         }
 
         root.into_any_element()

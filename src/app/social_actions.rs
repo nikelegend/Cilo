@@ -292,30 +292,7 @@ pub fn reset_session(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub fn logout_now(store: Entity<AppStore>, cx: &mut App) {
-    let wipe = store.update(cx, |s, cx| {
-        s.logout_confirm = false;
-        cx.notify();
-        s.logout_wipe
-    });
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        let res = spawn_bg(async move { api::logout(wipe).await }).await;
-        match res {
-            Ok(Ok(())) => {
-                let st = store.clone();
-                cx.update(|cx| {
-                    reset_session(st.clone(), cx);
-                    st.update(cx, |s, cx| {
-                        let lang = s.lang();
-                        s.show_toast(t(lang, "Đã đăng xuất", "Logged out"), false, cx);
-                    });
-                    start_qr(st, cx);
-                });
-            }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
-        }
-    })
-    .detach();
+    crate::app::events::logout_now(store, cx);
 }
 
 // ---------------------------------------------------------------------------

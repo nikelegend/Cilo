@@ -333,7 +333,114 @@ pub fn scaled_even_dims(src_w: u32, src_h: u32, max_w: u32) -> (u32, u32) {
     (ew, eh)
 }
 
-/// Dò nhanh thông số video bằng `ffprobe` (không phụ thuộc OS).
+/// Phân tích đầu ra `stderr` của `ffmpeg -hide_banner -i <file>` để lấy kích thước,
+/// thời lượng, fps, góc xoay và sự tồn tại luồng audio (loại bỏ hoàn toàn nhu cầu đóng gói `ffprobe`).
+pub(crate) fn parse_ffmpeg_probe_stderr(stderr: &str) -> Option<VideoProbe> {
+    if !stderr.contains("Duration:") && !stderr.contains("Stream #") {
+        return None;
+    }
+    let mut probe = VideoProbe {
+        width: 640,
+        height: 360,
+        duration: 0.0,
+        fps: 24.0,
+        has_audio: false,
+    };
+    let mut got_video = false;
+    let mut pending_rot = 0i32;
+
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Duration:") {
+            let dur_tok = rest.split(',').next().unwrap_or("").trim();
+            if dur_tok != "N/A" {
+                let mut parts = dur_tok.split(':');
+                if let (Some(h), Some(m), Some(s)) = (parts.next(), parts.next(), parts.next()) {
+                    if let (Ok(hh), Ok(mm), Ok(ss)) =
+                        (h.parse::<f64>(), m.parse::<f64>(), s.parse::<f64>())
+                    {
+                        let d = hh * 3600.0 + mm * 60.0 + ss;
+                        if d.is_finite() && d > 0.0 {
+                            probe.duration = d;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if trimmed.contains("Stream #") && trimmed.contains(": Video:") && !got_video {
+            got_video = true;
+            for seg in trimmed.split(',') {
+                let tok = seg.trim().split_whitespace().next().unwrap_or("");
+                if let Some((ws, hs)) = tok.split_once('x') {
+                    if let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>()) {
+                        if w >= 16 && h >= 16 && w <= 16384 && h <= 16384 {
+                            probe.width = w;
+                            probe.height = h;
+                            break;
+                        }
+                    }
+                }
+            }
+            for seg in trimmed.split(',') {
+                let s = seg.trim();
+                if let Some(val) = s.strip_suffix(" fps").or_else(|| s.strip_suffix(" tbr")) {
+                    if let Ok(f) = val.trim().parse::<f64>() {
+                        if f.is_finite() && (5.0..=120.0).contains(&f) {
+                            probe.fps = f;
+                            if s.ends_with(" fps") {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if got_video && pending_rot == 0 {
+            let low = trimmed.to_ascii_lowercase();
+            if let Some(idx) = low.find("rotation of ") {
+                let num_str = trimmed[idx + "rotation of ".len()..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                if let Ok(deg) = num_str.parse::<f64>() {
+                    pending_rot = deg.round() as i32;
+                }
+            } else if let Some(rest) = low.strip_prefix("rotate") {
+                if let Some(val) = rest.trim().strip_prefix(':') {
+                    if let Ok(deg) = val.trim().parse::<i32>() {
+                        pending_rot = deg;
+                    }
+                }
+            }
+        }
+        if trimmed.contains("Stream #") && trimmed.contains(": Audio:") {
+            probe.has_audio = true;
+        }
+    }
+
+    if pending_rot.abs() % 180 == 90 {
+        std::mem::swap(&mut probe.width, &mut probe.height);
+    }
+    Some(probe)
+}
+
+fn probe_video_via_ffmpeg(path: &Path) -> Option<VideoProbe> {
+    let mut cmd = Command::new(resolve_media_bin("ffmpeg"));
+    configure_hidden_command(&mut cmd);
+    cmd.args(["-nostdin", "-hide_banner", "-i"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let out = cmd.output().ok()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    parse_ffmpeg_probe_stderr(&stderr)
+}
+
+/// Dò nhanh thông số video: ưu tiên `ffprobe` nếu có sẵn, tự fallback sang `ffmpeg -i`
+/// (giúp giảm ~105 MB bộ cài Windows & ~70 MB trên macOS khi không cần đóng gói `ffprobe`).
 pub fn probe_video(path: &Path) -> VideoProbe {
     let mut cmd = Command::new(resolve_media_bin("ffprobe"));
     configure_hidden_command(&mut cmd);
@@ -351,13 +458,13 @@ pub fn probe_video(path: &Path) -> VideoProbe {
     .stderr(Stdio::null());
 
     let Ok(out) = cmd.output() else {
-        return VideoProbe::default();
+        return probe_video_via_ffmpeg(path).unwrap_or_default();
     };
     if !out.status.success() {
-        return VideoProbe::default();
+        return probe_video_via_ffmpeg(path).unwrap_or_default();
     }
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
-        return VideoProbe::default();
+        return probe_video_via_ffmpeg(path).unwrap_or_default();
     };
 
     let mut probe = VideoProbe::default();
@@ -725,4 +832,37 @@ pub fn fmt_video_time(secs: f64) -> String {
     let m = total / 60;
     let s = total % 60;
     format!("{m}:{s:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ffmpeg_probe_handles_landscape_rotated_portrait_and_no_audio() {
+        let landscape = "\
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
+  Duration: 00:01:23.45, start: 0.000000, bitrate: 1200 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High), yuv420p(tv), 1280x720 [SAR 1:1 DAR 16:9], 30 fps, 30 tbr, 15360 tbn
+  Stream #0:1[0x2](und): Audio: aac (LC), 48000 Hz, stereo, fltp, 128 kb/s
+";
+        let p = parse_ffmpeg_probe_stderr(landscape).expect("probe ok");
+        assert_eq!((p.width, p.height), (1280, 720));
+        assert!((p.duration - 83.45).abs() < 0.01);
+        assert!((p.fps - 30.0).abs() < 0.01);
+        assert!(p.has_audio);
+
+        let portrait_rot = "\
+  Duration: 00:00:10.50, start: 0.000000, bitrate: 900 kb/s
+  Stream #0:0(und): Video: h264 (Main), yuv420p, 1920x1080, 29.97 fps, 30 tbr
+    Side data:
+      displaymatrix: rotation of -90.00 degrees
+";
+        let p2 = parse_ffmpeg_probe_stderr(portrait_rot).expect("rotated probe ok");
+        assert_eq!((p2.width, p2.height), (1080, 1920));
+        assert!((p2.duration - 10.5).abs() < 0.01);
+        assert!(!p2.has_audio);
+
+        assert!(parse_ffmpeg_probe_stderr("not a media file").is_none());
+    }
 }

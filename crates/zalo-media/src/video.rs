@@ -834,9 +834,33 @@ impl VideoDecoder {
                 apply_no_window(&mut cmd);
                 let c = cmd
                     .args([
-                        "-hide_banner", "-loglevel", "error",
-                        "-f", "h264", "-i", "-",
-                        "-f", "mjpeg", "-q:v", "5", "-",
+                        "-nostdin",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-probesize",
+                        "4096",
+                        "-analyzeduration",
+                        "0",
+                        "-flags",
+                        "low_delay",
+                        "-threads",
+                        "1",
+                        "-f",
+                        "h264",
+                        "-i",
+                        "-",
+                        "-strict",
+                        "unofficial",
+                        "-pix_fmt",
+                        "yuvj420p",
+                        "-flush_packets",
+                        "1",
+                        "-f",
+                        "mjpeg",
+                        "-q:v",
+                        "5",
+                        "-",
                     ])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
@@ -1025,13 +1049,14 @@ mod tests {
 
     #[test]
     fn decode_h264_to_jpeg() {
-        if std::process::Command::new("ffmpeg").arg("-version").output().is_err() {
+        let ff = ffmpeg_executable();
+        if Command::new(&ff).arg("-version").output().is_err() {
             return;
         }
         let dir = std::env::temp_dir().join("zalo-media-test");
         std::fs::create_dir_all(&dir).unwrap();
         let h264 = dir.join("t.h264");
-        let st = std::process::Command::new("ffmpeg")
+        let st = Command::new(&ff)
             .args([
                 "-hide_banner", "-loglevel", "error", "-y",
                 "-f", "lavfi", "-i", "testsrc=size=160x120:rate=5", "-t", "1",

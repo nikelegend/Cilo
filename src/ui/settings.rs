@@ -72,7 +72,7 @@ impl SettingsTab {
     }
 }
 
-fn apply_shell_patch(
+pub(crate) fn apply_shell_patch(
     store: &Entity<AppStore>,
     patch: serde_json::Value,
     window: Option<&mut Window>,
@@ -524,6 +524,8 @@ pub struct SettingsModalView {
     playing_file: Option<String>,
     playing_seq: u64,
     pin_input: Entity<InputState>,
+    app_lock_pin_input: Entity<InputState>,
+    app_lock_busy: bool,
     qr_input: Entity<InputState>,
     qr_edit_input: Entity<InputState>,
     editing_qr_idx: Option<usize>,
@@ -541,6 +543,11 @@ impl SettingsModalView {
         let pin_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t(lang, "Nhập 4 chữ số (vd 1234)", "Enter 4 digits (e.g. 1234)"))
+                .masked(true)
+        });
+        let app_lock_pin_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(lang, "Nhập 4–8 chữ số…", "Enter 4–8 digits…"))
                 .masked(true)
         });
         let qr_input = cx.new(|cx| {
@@ -594,6 +601,16 @@ impl SettingsModalView {
             },
         ));
 
+        subs.push(cx.subscribe_in(
+            &app_lock_pin_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.submit_app_lock_pin(window, cx);
+                }
+            },
+        ));
+
         Self {
             store,
             tab: SettingsTab::General,
@@ -602,6 +619,8 @@ impl SettingsModalView {
             playing_file: None,
             playing_seq: 0,
             pin_input,
+            app_lock_pin_input,
+            app_lock_busy: false,
             qr_input,
             qr_edit_input,
             editing_qr_idx: None,
@@ -610,6 +629,68 @@ impl SettingsModalView {
             last_lang: lang,
             _subs: subs,
         }
+    }
+
+    fn submit_app_lock_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.app_lock_busy {
+            return;
+        }
+        let pin = self.app_lock_pin_input.read(cx).value().trim().to_string();
+        if !(4..=8).contains(&pin.len()) || !pin.bytes().all(|b| b.is_ascii_digit()) {
+            self.store.update(cx, |s, cx| {
+                let msg = t(
+                    s.lang(),
+                    "Mã PIN khoá ứng dụng phải gồm 4–8 chữ số",
+                    "App Lock PIN must be 4–8 digits",
+                );
+                s.show_toast(msg, true, cx);
+            });
+            return;
+        }
+        self.app_lock_busy = true;
+        cx.notify();
+        let st = self.store.clone();
+        let win_handle = window.window_handle();
+        cx.spawn(async move |weak, cx| {
+            let res = crate::app::spawn_bg(async move {
+                tokio::task::spawn_blocking(move || crate::system::hash_app_lock_pin(&pin))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            cx.update(|cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.app_lock_busy = false;
+                    match res {
+                        Ok(hash) => {
+                            let next =
+                                window_state::update_settings(&json!({ "app_lock_pin_hash": hash }));
+                            let _ = win_handle.update(cx, |_, window, cx| {
+                                this.app_lock_pin_input.update(cx, |inp, cx| {
+                                    inp.set_value(String::new(), window, cx);
+                                });
+                            });
+                            st.update(cx, |s, cx| {
+                                s.shell_settings = next;
+                                let msg = t(
+                                    s.lang(),
+                                    "Đã lưu mã PIN khoá ứng dụng (Ctrl+L)",
+                                    "App Lock PIN saved (Ctrl+L)",
+                                );
+                                s.show_toast(msg, false, cx);
+                                cx.notify();
+                            });
+                        }
+                        Err(err) => {
+                            st.update(cx, |s, cx| s.show_toast(err, true, cx));
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -1099,6 +1180,304 @@ impl SettingsModalView {
                     );
                 },
             ))
+            .child({
+                let dnd_active = cfg.is_dnd_active_now();
+                let sched_on = cfg.dnd_schedule_enabled;
+                let st_min = cfg.dnd_start_min;
+                let end_min = cfg.dnd_end_min;
+                let st_dnd_off = self.store.clone();
+                let st_dnd_1h = self.store.clone();
+                let st_dnd_4h = self.store.clone();
+                let st_dnd_7h = self.store.clone();
+                let st_sched = self.store.clone();
+                let st_s_dec = self.store.clone();
+                let st_s_inc = self.store.clone();
+                let st_e_dec = self.store.clone();
+                let st_e_inc = self.store.clone();
+
+                let preset_chip = |id: &'static str,
+                                   label: &'static str,
+                                   active: bool,
+                                   on_click: Box<dyn Fn(&mut Window, &mut App) + 'static>| {
+                    div()
+                        .id(id)
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .bg(if active { pal.accent } else { pal.surface3 })
+                        .border_1()
+                        .border_color(if active { pal.accent } else { pal.border })
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if active { hex(0xffffff) } else { pal.text })
+                        .cursor_pointer()
+                        .hover(move |s| s.opacity(0.9))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_click(window, cx);
+                        })
+                        .child(label)
+                };
+
+                let time_step = |id: &'static str,
+                                 label: &'static str,
+                                 on_click: Box<dyn Fn(&mut Window, &mut App) + 'static>| {
+                    div()
+                        .id(id)
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .bg(pal.surface3)
+                        .border_1()
+                        .border_color(pal.border)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text)
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.85))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_click(window, cx);
+                        })
+                        .child(label)
+                };
+
+                let status_label = if dnd_active {
+                    t(lang, "Đang tạm tắt thông báo & âm báo", "Notifications & sounds are muted")
+                } else {
+                    t(lang, "Tạm tắt popup, âm báo và nhấp nháy taskbar", "Pause popups, sounds, and taskbar flash")
+                };
+
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(11.0))
+                    .bg(pal.surface2)
+                    .border_1()
+                    .border_color(if dnd_active { hexa(0xf59e0b, 0.5) } else { pal.border })
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(icon(
+                                        IconKind::Moon,
+                                        16.0,
+                                        if dnd_active { hex(0xf59e0b) } else { pal.muted },
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.text)
+                                                    .child(t(
+                                                        lang,
+                                                        "Không làm phiền (Do Not Disturb)",
+                                                        "Do Not Disturb",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(pal.muted)
+                                                    .child(status_label),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(preset_chip(
+                                        "set-dnd-off",
+                                        t(lang, "Tắt", "Off"),
+                                        !dnd_active,
+                                        Box::new(move |w, cx| {
+                                            apply_shell_patch(
+                                                &st_dnd_off,
+                                                json!({ "dnd_until_ms": 0, "dnd_schedule_enabled": false }),
+                                                Some(w),
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(preset_chip(
+                                        "set-dnd-1h",
+                                        t(lang, "1g", "1h"),
+                                        false,
+                                        Box::new(move |w, cx| {
+                                            let until = crate::system::unix_ms() + 3_600_000;
+                                            apply_shell_patch(
+                                                &st_dnd_1h,
+                                                json!({ "dnd_until_ms": until }),
+                                                Some(w),
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(preset_chip(
+                                        "set-dnd-4h",
+                                        t(lang, "4g", "4h"),
+                                        false,
+                                        Box::new(move |w, cx| {
+                                            let until = crate::system::unix_ms() + 4 * 3_600_000;
+                                            apply_shell_patch(
+                                                &st_dnd_4h,
+                                                json!({ "dnd_until_ms": until }),
+                                                Some(w),
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(preset_chip(
+                                        "set-dnd-7am",
+                                        "07:00",
+                                        false,
+                                        Box::new(move |w, cx| {
+                                            let until = window_state::ShellSettings::next_morning_7am_ms(
+                                                crate::system::unix_ms(),
+                                                window_state::ShellSettings::current_local_minute(),
+                                            );
+                                            apply_shell_patch(
+                                                &st_dnd_7h,
+                                                json!({ "dnd_until_ms": until }),
+                                                Some(w),
+                                                cx,
+                                            );
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .pt(px(4.0))
+                            .border_t_1()
+                            .border_color(pal.line_soft)
+                            .child(
+                                div()
+                                    .id("set-dnd-sched-toggle")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(pal.text)
+                                            .child(t(
+                                                lang,
+                                                "Tự động theo khung giờ",
+                                                "Auto quiet hours",
+                                            )),
+                                    )
+                                    .child(studio_switch(
+                                        "set-dnd-sched-sw",
+                                        sched_on,
+                                        false,
+                                        pal,
+                                        move |next, w, cx| {
+                                            apply_shell_patch(
+                                                &st_sched,
+                                                json!({ "dnd_schedule_enabled": next }),
+                                                Some(w),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(time_step(
+                                        "set-dnd-s-dec",
+                                        "-",
+                                        Box::new(move |w, cx| {
+                                            let next = (st_min + 1440 - 30) % 1440;
+                                            apply_shell_patch(
+                                                &st_s_dec,
+                                                json!({ "dnd_start_min": next }),
+                                                Some(w),
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text)
+                                            .child(window_state::ShellSettings::fmt_hhmm(st_min)),
+                                    )
+                                    .child(time_step(
+                                        "set-dnd-s-inc",
+                                        "+",
+                                        Box::new(move |w, cx| {
+                                            let next = (st_min + 30) % 1440;
+                                            apply_shell_patch(
+                                                &st_s_inc,
+                                                json!({ "dnd_start_min": next }),
+                                                Some(w),
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(div().text_size(px(12.0)).text_color(pal.muted).child("→"))
+                                    .child(time_step(
+                                        "set-dnd-e-dec",
+                                        "-",
+                                        Box::new(move |w, cx| {
+                                            let next = (end_min + 1440 - 30) % 1440;
+                                            apply_shell_patch(
+                                                &st_e_dec,
+                                                json!({ "dnd_end_min": next }),
+                                                Some(w),
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text)
+                                            .child(window_state::ShellSettings::fmt_hhmm(end_min)),
+                                    )
+                                    .child(time_step(
+                                        "set-dnd-e-inc",
+                                        "+",
+                                        Box::new(move |w, cx| {
+                                            let next = (end_min + 30) % 1440;
+                                            apply_shell_patch(
+                                                &st_e_inc,
+                                                json!({ "dnd_end_min": next }),
+                                                Some(w),
+                                                cx,
+                                            );
+                                        }),
+                                    )),
+                            ),
+                    )
+            })
             .child(section_title(
                 t(lang, "Tải xuống & lưu trữ", "Downloads & storage"),
                 pal,
@@ -1509,7 +1888,7 @@ impl SettingsModalView {
         cfg: &window_state::ShellSettings,
         _hidden_pin_count: usize,
         pal: Palette,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let count = cfg.privacy_count();
         let status_text = if count > 0 {
@@ -1669,6 +2048,215 @@ impl SettingsModalView {
                             .child(status_text),
                     ),
             )
+            // App Lock (Ctrl+L)
+            .child(div().h(px(6.0)))
+            .child(section_title(
+                t(
+                    lang,
+                    "Khoá màn hình ứng dụng (Ctrl+L)",
+                    "App Lock screen (Ctrl+L)",
+                ),
+                pal,
+            ))
+            .child({
+                let has_lock_pin = !cfg.app_lock_pin_hash.is_empty();
+                let cur_idle = cfg.app_lock_idle_mins;
+                let st_lock_now = self.store.clone();
+                let st_lock_off = self.store.clone();
+                let lock_busy = self.app_lock_busy;
+                let on_save_pin = cx.listener(|this, _, window, cx| {
+                    this.submit_app_lock_pin(window, cx);
+                });
+
+                let mut box_el = div()
+                    .w_full()
+                    .p(px(13.0))
+                    .rounded(px(12.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon(
+                                        IconKind::Lock,
+                                        15.0,
+                                        if has_lock_pin { pal.green } else { pal.muted },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text)
+                                            .child(if has_lock_pin {
+                                                t(
+                                                    lang,
+                                                    "Đã bật khoá PIN (Argon2id)",
+                                                    "PIN lock enabled (Argon2id)",
+                                                )
+                                            } else {
+                                                t(
+                                                    lang,
+                                                    "Chưa đặt mã PIN khoá màn hình",
+                                                    "No App Lock PIN set",
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .when(has_lock_pin, |d| {
+                                d.child(pill_badge(
+                                    t(lang, "Đang bật", "Active"),
+                                    hexa(0x22c55e, if pal.is_dark { 0.16 } else { 0.12 }),
+                                    pal.green,
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div().flex_1().child(
+                                    Input::new(&self.app_lock_pin_input)
+                                        .small()
+                                        .w_full(),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .id("set-applock-save")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(pal.accent)
+                                    .text_color(pal.accent_ink)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .whitespace_nowrap()
+                                    .when(lock_busy, |d| d.opacity(0.6))
+                                    .when(!lock_busy, |d| {
+                                        d.cursor_pointer()
+                                            .hover(move |s| s.bg(pal.accent2))
+                                            .on_click(on_save_pin)
+                                    })
+                                    .child(if has_lock_pin {
+                                        t(lang, "Đổi PIN", "Change PIN")
+                                    } else {
+                                        t(lang, "Đặt PIN", "Set PIN")
+                                    }),
+                            ),
+                    );
+
+                if has_lock_pin {
+                    let mut idle_row = div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(pal.muted)
+                                .mr(px(4.0))
+                                .child(t(lang, "Tự khoá khi rảnh:", "Auto-lock idle:")),
+                        );
+                    for (mins, lbl_vi, lbl_en) in [
+                        (0u32, "Tắt", "Off"),
+                        (5, "5 phút", "5 min"),
+                        (15, "15 phút", "15 min"),
+                        (30, "30 phút", "30 min"),
+                    ] {
+                        let active = cur_idle == mins;
+                        let st_idle = self.store.clone();
+                        idle_row = idle_row.child(
+                            div()
+                                .id(ElementId::Name(SharedString::from(format!(
+                                    "set-applock-idle-{mins}"
+                                ))))
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded_full()
+                                .bg(if active { pal.accent_soft } else { pal.surface2 })
+                                .border_1()
+                                .border_color(if active {
+                                    hexa(0x3f9bff, 0.45)
+                                } else {
+                                    pal.border
+                                })
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if active { pal.accent_fg } else { pal.text2 })
+                                .cursor_pointer()
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    apply_shell_patch(
+                                        &st_idle,
+                                        json!({ "app_lock_idle_mins": mins }),
+                                        Some(window),
+                                        cx,
+                                    );
+                                })
+                                .child(t(lang, lbl_vi, lbl_en)),
+                        );
+                    }
+
+                    box_el = box_el.child(idle_row).child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(action_btn(
+                                "set-applock-now",
+                                t(lang, "Khoá ngay (Ctrl+L)", "Lock now (Ctrl+L)"),
+                                true,
+                                false,
+                                pal,
+                                move |_, cx| {
+                                    st_lock_now.update(cx, |s, cx| {
+                                        s.settings_open = false;
+                                        s.set_app_locked(true);
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .child(action_btn(
+                                "set-applock-disable",
+                                t(lang, "Tắt khoá PIN", "Disable PIN lock"),
+                                false,
+                                true,
+                                pal,
+                                move |window, cx| {
+                                    apply_shell_patch(
+                                        &st_lock_off,
+                                        json!({
+                                            "app_lock_pin_hash": "",
+                                            "app_lock_idle_mins": 0
+                                        }),
+                                        Some(window),
+                                        cx,
+                                    );
+                                },
+                            )),
+                    );
+                }
+                box_el
+            })
             .into_any_element()
     }
 

@@ -102,15 +102,23 @@ pub struct AppCore {
 
 impl AppCore {
     pub fn new(data_dir: PathBuf, events: EventTx) -> Result<Self, String> {
+        let initial_uid = crate::session::peek_session_uid(&data_dir);
+        Self::new_for_account(data_dir, initial_uid.as_deref(), events)
+    }
+
+    /// Khởi tạo một `AppCore` độc lập cho `uid` cụ thể (hoặc DB rỗng khi `uid == None` dùng cho luồng đăng nhập/thêm tài khoản QR).
+    pub fn new_for_account(
+        data_dir: PathBuf,
+        uid: Option<&str>,
+        events: EventTx,
+    ) -> Result<Self, String> {
         std::fs::create_dir_all(&data_dir).map_err(|e| {
             format!("tạo thư mục dữ liệu {}: {e}", data_dir.display())
         })?;
         // Siết quyền 0700/0600 cho thư mục dữ liệu, tệp log & xoá tệp cookie dạng rõ tồn đọng từ bản cũ.
         crate::vault::harden_data_dir(&data_dir);
-        // Nếu đã có `session.json` kèm `uid`, mở thẳng DB riêng `<data_dir>/accounts/<uid>/zalo-lite.db`
-        // ngay khi khởi động để tuyệt đối không lẫn dữ liệu tài khoản cũ.
-        let db = if let Some(uid) = crate::session::peek_session_uid(&data_dir) {
-            let d = Db::open_for_account(&data_dir, &uid)?;
+        let db = if let Some(u) = uid.map(str::trim).filter(|s| !s.is_empty()) {
+            let d = Db::open_for_account(&data_dir, u)?;
             d.backfill_fts5_background();
             d
         } else {

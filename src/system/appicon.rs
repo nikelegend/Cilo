@@ -198,26 +198,31 @@ mod tests {
 
     #[test]
     fn data_dir_respects_xdg_and_home() {
+        #[cfg(windows)]
+        let abs_xdg = r"C:\opt\data";
+        #[cfg(not(windows))]
+        let abs_xdg = "/opt/data";
+
         // XDG absolute thắng.
         assert_eq!(
-            data_dir_from(Some("/opt/data"), Some("/home/u")),
-            Some(PathBuf::from("/opt/data"))
+            data_dir_from(Some(abs_xdg), Some("/home/u")),
+            Some(PathBuf::from(abs_xdg))
         );
         // XDG relative → bỏ, rớt về HOME.
         assert_eq!(
             data_dir_from(Some("relative"), Some("/home/u")),
-            Some(PathBuf::from("/home/u/.local/share"))
+            Some(PathBuf::from("/home/u").join(".local/share"))
         );
         // XDG rỗng → HOME.
         assert_eq!(
             data_dir_from(Some("   "), Some("/home/u")),
-            Some(PathBuf::from("/home/u/.local/share"))
+            Some(PathBuf::from("/home/u").join(".local/share"))
         );
         // Không HOME → None (bỏ qua cài, không panic).
         assert_eq!(data_dir_from(None, None), None);
         assert_eq!(
-            data_dir_from(Some("/opt/data"), None),
-            Some(PathBuf::from("/opt/data"))
+            data_dir_from(Some(abs_xdg), None),
+            Some(PathBuf::from(abs_xdg))
         );
     }
 

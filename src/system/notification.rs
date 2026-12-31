@@ -66,7 +66,12 @@ impl FilterState {
         msg: &IncomingMessage,
         now_ms: i64,
     ) -> Option<NotificationRequest> {
-        if !cfg.notifications || msg.mine || msg.muted || (focused && !cfg.notify_when_focused) {
+        if !cfg.notifications
+            || cfg.is_dnd_active_at(now_ms, ShellSettings::current_local_minute())
+            || msg.mine
+            || msg.muted
+            || (focused && !cfg.notify_when_focused)
+        {
             return None;
         }
         let body = notification_body(msg);
@@ -108,7 +113,7 @@ impl FilterState {
             self.thread_last_fire.insert(msg.thread_id.clone(), now_ms);
             self.thread_pending.insert(msg.thread_id.clone(), 0);
             let title = notification_title_for(msg, lang);
-            let shown_body = if cfg.notify_hide_preview {
+            let shown_body = if cfg.notify_hide_preview || crate::system::is_app_locked_flag() {
                 crate::i18n::t(lang, "Bạn có tin nhắn mới", "You have a new message").to_string()
             } else {
                 body_or_fallback(&body, lang)
@@ -350,7 +355,11 @@ fn state() -> &'static Mutex<FilterState> {
 }
 
 fn should_play_incoming_sound(cfg: &ShellSettings, msg: &IncomingMessage, now: i64) -> bool {
-    if !cfg.sound || msg.mine || msg.muted {
+    if !cfg.sound
+        || cfg.is_dnd_active_at(now, ShellSettings::current_local_minute())
+        || msg.mine
+        || msg.muted
+    {
         return false;
     }
     let prev = LAST_SOUND_MS.load(std::sync::atomic::Ordering::Relaxed);
@@ -397,7 +406,12 @@ pub fn notify_incoming(msg: IncomingMessage) {
     if should_play_incoming_sound(&cfg, &msg, now) {
         super::sound::play_notification_sound();
     }
-    if cfg.notifications && !msg.mine && !msg.muted && !focused {
+    if cfg.notifications
+        && !cfg.is_dnd_active_at(now, ShellSettings::current_local_minute())
+        && !msg.mine
+        && !msg.muted
+        && !focused
+    {
         super::dock_badge::flash_taskbar();
     }
     let req = {
@@ -1010,5 +1024,19 @@ mod tests {
         assert!(!should_play_incoming_sound(&c, &muted, 20_000));
         c.sound = false;
         assert!(!should_play_incoming_sound(&c, &m, 20_000));
+    }
+
+    #[test]
+    fn dnd_silences_notifications_and_sound() {
+        LAST_SOUND_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let now = now_ms();
+        let mut c = cfg();
+        c.notifications = true;
+        c.sound = true;
+        c.dnd_until_ms = now + 60_000;
+        let m = msg("t1", "Lan", "hi");
+        let mut f = FilterState::default();
+        assert!(f.decide(&c, false, &m, now).is_none());
+        assert!(!should_play_incoming_sound(&c, &m, now));
     }
 }

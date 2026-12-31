@@ -124,8 +124,20 @@ pub struct ShellSettings {
     pub hide_typing: bool,
     /// Cilo Studio · Riêng tư: chặn gửi tín hiệu "Đã nhận".
     pub hide_delivered: bool,
+    /// Hash Argon2id của mã PIN khoá màn hình ứng dụng (`<salt>|argon2id$<hash>`; rỗng = tắt).
+    pub app_lock_pin_hash: String,
+    /// Số phút không thao tác trước khi tự khoá màn hình (`0` = tắt tự khoá).
+    pub app_lock_idle_mins: u32,
     /// Tự mở hộp thoại hỏi đồng bộ tin nhắn mới từ điện thoại mỗi khi khởi động Cilo.
     pub prompt_sync_on_startup: bool,
+    /// Mốc epoch ms kết thúc chế độ Không làm phiền thủ công (`0` = tắt).
+    pub dnd_until_ms: i64,
+    /// Bật lịch tự động Không làm phiền hàng ngày theo khung giờ địa phương.
+    pub dnd_schedule_enabled: bool,
+    /// Phút bắt đầu khung giờ im lặng (0..1439, mặc định 22:00 = 1320).
+    pub dnd_start_min: u16,
+    /// Phút kết thúc khung giờ im lặng (0..1439, mặc định 07:00 = 420).
+    pub dnd_end_min: u16,
     /// Cilo Studio · Riêng tư: chặn gửi tín hiệu "Đã xem".
     pub hide_seen: bool,
     /// Cilo Studio · Phản hồi nhanh khi từ chối cuộc gọi đến.
@@ -169,7 +181,13 @@ impl Default for ShellSettings {
             noti_sound: String::new(),
             ringtone: String::new(),
             hide_typing: false,
+            app_lock_pin_hash: String::new(),
+            app_lock_idle_mins: 0,
             prompt_sync_on_startup: true,
+            dnd_until_ms: 0,
+            dnd_schedule_enabled: false,
+            dnd_start_min: 22 * 60,
+            dnd_end_min: 7 * 60,
             hide_delivered: false,
             hide_seen: false,
             quick_reply_enabled: true,
@@ -182,6 +200,56 @@ impl Default for ShellSettings {
 }
 
 impl ShellSettings {
+    /// Định dạng phút trong ngày (0..1439) thành `HH:MM`.
+    pub fn fmt_hhmm(mins: u16) -> String {
+        let m = mins % 1440;
+        format!("{:02}:{:02}", m / 60, m % 60)
+    }
+
+    /// Lấy phút hiện tại trong ngày theo giờ địa phương (fallback UTC nếu OS không cấp offset).
+    pub fn current_local_minute() -> u16 {
+        let now = time::OffsetDateTime::now_local()
+            .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+        (now.hour() as u16) * 60 + (now.minute() as u16)
+    }
+
+    /// Mốc epoch ms cho `07:00` sáng tiếp theo (nếu hiện tại trước 07:00 thì là hôm nay, ngược lại ngày mai).
+    pub fn next_morning_7am_ms(now_ms: i64, local_min: u16) -> i64 {
+        let seven = 7u16 * 60;
+        let diff_min = if local_min < seven {
+            (seven - local_min) as i64
+        } else {
+            (24 * 60 - local_min + seven) as i64
+        };
+        now_ms + diff_min * 60_000
+    }
+
+    /// Kiểm tra chế độ Không làm phiền (DND) có đang kích hoạt tại `(now_ms, local_min)` hay không.
+    pub fn is_dnd_active_at(&self, now_ms: i64, local_min: u16) -> bool {
+        if self.dnd_until_ms > now_ms {
+            return true;
+        }
+        if !self.dnd_schedule_enabled {
+            return false;
+        }
+        let cur = local_min % 1440;
+        let start = self.dnd_start_min % 1440;
+        let end = self.dnd_end_min % 1440;
+        if start == end {
+            return false;
+        }
+        if start < end {
+            cur >= start && cur < end
+        } else {
+            cur >= start || cur < end
+        }
+    }
+
+    /// Kiểm tra chế độ Không làm phiền tại thời điểm hiện tại.
+    pub fn is_dnd_active_now(&self) -> bool {
+        self.is_dnd_active_at(crate::system::unix_ms(), Self::current_local_minute())
+    }
+
     /// Đếm số lớp bảo vệ riêng tư đang bật (0..=3).
     pub fn privacy_count(&self) -> usize {
         [self.hide_typing, self.hide_delivered, self.hide_seen]
@@ -209,6 +277,7 @@ impl ShellSettings {
                 | "cap_60fps"
                 | "sound"
                 | "prompt_sync_on_startup"
+                | "dnd_schedule_enabled"
                 | "hide_typing"
                 | "hide_delivered"
                 | "hide_seen"
@@ -225,6 +294,7 @@ impl ShellSettings {
                         "cap_60fps" => out.cap_60fps = b,
                         "sound" => out.sound = b,
                         "prompt_sync_on_startup" => out.prompt_sync_on_startup = b,
+                        "dnd_schedule_enabled" => out.dnd_schedule_enabled = b,
                         "hide_typing" => out.hide_typing = b,
                         "hide_delivered" => out.hide_delivered = b,
                         "hide_seen" => out.hide_seen = b,
@@ -260,6 +330,36 @@ impl ShellSettings {
                 "ringtone" => {
                     if let Some(s) = v.as_str() {
                         out.ringtone = sanitize_file_name(s);
+                    }
+                }
+                "app_lock_pin_hash" => {
+                    if let Some(s) = v.as_str() {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() || trimmed.contains("|argon2id$") {
+                            out.app_lock_pin_hash = trimmed.to_string();
+                        }
+                    }
+                }
+                "app_lock_idle_mins" => {
+                    if let Some(n) = v.as_u64() {
+                        if matches!(n, 0 | 5 | 15 | 30 | 60) {
+                            out.app_lock_idle_mins = n as u32;
+                        }
+                    }
+                }
+                "dnd_until_ms" => {
+                    if let Some(n) = v.as_i64() {
+                        out.dnd_until_ms = n.max(0);
+                    }
+                }
+                "dnd_start_min" => {
+                    if let Some(n) = v.as_u64() {
+                        out.dnd_start_min = (n % 1440) as u16;
+                    }
+                }
+                "dnd_end_min" => {
+                    if let Some(n) = v.as_u64() {
+                        out.dnd_end_min = (n % 1440) as u16;
                     }
                 }
                 "download_dir" => {
@@ -832,7 +932,13 @@ mod tests {
             noti_sound: "noti-pop.mp3".into(),
             ringtone: "ringtone-a.mp3".into(),
             hide_typing: true,
+            app_lock_pin_hash: String::new(),
+            app_lock_idle_mins: 0,
             prompt_sync_on_startup: true,
+            dnd_until_ms: 1_700_000_000_000,
+            dnd_schedule_enabled: true,
+            dnd_start_min: 22 * 60,
+            dnd_end_min: 7 * 60,
             hide_delivered: false,
             hide_seen: true,
             quick_reply_enabled: true,
@@ -844,7 +950,7 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 22);
+        assert_eq!(obj.len(), 29);
         assert_eq!(v["theme"], "light");
         assert_eq!(v["lang"], "en");
         assert_eq!(v["font_size"], "lg");
@@ -863,6 +969,41 @@ mod tests {
         assert_eq!(v["quick_reply_enabled"], true);
         let back: ShellSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn dnd_manual_and_overnight_schedule_work_accurately() {
+        let mut s = ShellSettings::default();
+        assert!(!s.is_dnd_active_at(1_000, 10 * 60));
+
+        s.dnd_until_ms = 5_000;
+        assert!(s.is_dnd_active_at(4_999, 10 * 60));
+        assert!(!s.is_dnd_active_at(5_000, 10 * 60));
+
+        s.dnd_schedule_enabled = true;
+        s.dnd_start_min = 22 * 60;
+        s.dnd_end_min = 7 * 60;
+        assert!(s.is_dnd_active_at(6_000, 22 * 60));
+        assert!(s.is_dnd_active_at(6_000, 23 * 60 + 59));
+        assert!(s.is_dnd_active_at(6_000, 0));
+        assert!(s.is_dnd_active_at(6_000, 6 * 60 + 59));
+        assert!(!s.is_dnd_active_at(6_000, 7 * 60));
+        assert!(!s.is_dnd_active_at(6_000, 21 * 60 + 59));
+
+        s.dnd_start_min = 12 * 60;
+        s.dnd_end_min = 13 * 60 + 30;
+        assert!(!s.is_dnd_active_at(6_000, 11 * 60 + 59));
+        assert!(s.is_dnd_active_at(6_000, 12 * 60));
+        assert!(s.is_dnd_active_at(6_000, 13 * 60 + 29));
+        assert!(!s.is_dnd_active_at(6_000, 13 * 60 + 30));
+
+        let now = 1_000_000i64;
+        assert_eq!(ShellSettings::next_morning_7am_ms(now, 6 * 60), now + 60 * 60_000);
+        assert_eq!(
+            ShellSettings::next_morning_7am_ms(now, 23 * 60),
+            now + 8 * 60 * 60_000
+        );
+        assert_eq!(ShellSettings::fmt_hhmm(22 * 60 + 30), "22:30");
     }
 
     #[test]
@@ -928,5 +1069,34 @@ mod tests {
         fs::write(shell_settings_path(&dir), r#"{"notifications": "on"}"#).unwrap();
         assert_eq!(load_shell_settings(&dir), ShellSettings::default());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_lock_pin_hash_verify_and_settings_patch() {
+        let h = crate::system::hash_app_lock_pin("2580").expect("hash 4-digit pin");
+        assert!(h.contains("|argon2id$"));
+        assert!(crate::system::verify_app_lock_pin(&h, "2580"));
+        assert!(!crate::system::verify_app_lock_pin(&h, "9999"));
+        assert!(!crate::system::verify_app_lock_pin(&h, "abcd"));
+        assert!(!crate::system::verify_app_lock_pin("", "2580"));
+        assert!(!crate::system::verify_app_lock_pin("bad-format", "2580"));
+        assert!(crate::system::hash_app_lock_pin("12").is_err());
+        assert!(crate::system::hash_app_lock_pin("123456789").is_err());
+        assert!(crate::system::hash_app_lock_pin("12ab").is_err());
+
+        let base = ShellSettings::default();
+        let merged = base.merged_with_patch(&serde_json::json!({
+            "app_lock_pin_hash": h,
+            "app_lock_idle_mins": 15,
+        }));
+        assert_eq!(merged.app_lock_pin_hash, h);
+        assert_eq!(merged.app_lock_idle_mins, 15);
+
+        let rejected = merged.merged_with_patch(&serde_json::json!({
+            "app_lock_pin_hash": "plaintext-pin",
+            "app_lock_idle_mins": 7,
+        }));
+        assert_eq!(rejected.app_lock_pin_hash, h);
+        assert_eq!(rejected.app_lock_idle_mins, 15);
     }
 }

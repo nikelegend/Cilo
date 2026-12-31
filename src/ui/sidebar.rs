@@ -4579,27 +4579,62 @@ fn render_thread_row(
         );
     }
 
-    if let Some(ico) = preview_icon {
-        sub_row = sub_row.child(icon(ico, 12.0, pal.muted));
-    }
-
-    let preview_full = if sender_prefix.is_empty() {
-        preview
+    let draft_preview = if active {
+        None
     } else {
-        format!("{sender_prefix}{preview}")
+        store
+            .read(cx)
+            .drafts
+            .get(&tid)
+            .filter(|d| !d.trim().is_empty())
+            .cloned()
     };
-    sub_row = sub_row.child(render_inline_preview_text(
-        store,
-        &preview_full,
-        12.5,
-        if has_unread { pal.text2 } else { pal.muted },
-        if has_unread {
-            FontWeight::MEDIUM
+
+    if let Some(draft_txt) = draft_preview {
+        let draft_one_line = draft_txt
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        sub_row = sub_row
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.danger)
+                    .child(t(lang, "[Bản nháp]", "[Draft]")),
+            )
+            .child(render_inline_preview_text(
+                store,
+                &draft_one_line,
+                12.5,
+                pal.text2,
+                FontWeight::NORMAL,
+                cx,
+            ));
+    } else {
+        if let Some(ico) = preview_icon {
+            sub_row = sub_row.child(icon(ico, 12.0, pal.muted));
+        }
+
+        let preview_full = if sender_prefix.is_empty() {
+            preview
         } else {
-            FontWeight::NORMAL
-        },
-        cx,
-    ));
+            format!("{sender_prefix}{preview}")
+        };
+        sub_row = sub_row.child(render_inline_preview_text(
+            store,
+            &preview_full,
+            12.5,
+            if has_unread { pal.text2 } else { pal.muted },
+            if has_unread {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            },
+            cx,
+        ));
+    }
 
     if thread.muted {
         sub_row = sub_row.child(icon(IconKind::Mute, 12.0, pal.faint));

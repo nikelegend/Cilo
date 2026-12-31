@@ -316,6 +316,9 @@ fn publisher_loop() {}
 
 /// Nhấp nháy icon Cilo trên thanh Taskbar Windows khi có tin nhắn mới lúc cửa sổ không focus.
 pub fn flash_taskbar() {
+    if crate::system::window_state::settings().is_dnd_active_now() {
+        return;
+    }
     #[cfg(target_os = "windows")]
     win_taskbar::flash_taskbar();
 }

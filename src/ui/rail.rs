@@ -17,7 +17,7 @@ use gpui::{AnyElement, App, Entity, SharedString, Window, div, px};
 use gpui_component::tooltip::Tooltip;
 
 use crate::api;
-use crate::app::{AppEvent, AppStore, chat_actions, social_actions};
+use crate::app::{AppEvent, AppStore, chat_actions, events, social_actions};
 use crate::i18n::{Lang, t};
 use crate::ui::common::{count_badge, render_avatar};
 use crate::ui::icons::{IconKind, icon};
@@ -216,6 +216,10 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         has_update_notice,
         update_ready,
         update_version,
+        has_app_lock_pin,
+        dnd_active,
+        dnd_popover_open,
+        accounts,
     ) = {
         let s = store.read(cx);
         let pal = palette(&s.shell_settings.theme);
@@ -235,6 +239,8 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             crate::system::updater::UpdatePhase::ReadyToRestart { .. }
         );
         let update_version = s.update_state.available_version().map(str::to_string);
+        let has_app_lock_pin = !s.shell_settings.app_lock_pin_hash.is_empty();
+        let dnd_active = s.shell_settings.is_dnd_active_now();
         (
             s.lang(),
             pal,
@@ -252,6 +258,10 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             has_update_notice,
             update_ready,
             update_version,
+            has_app_lock_pin,
+            dnd_active,
+            s.dnd_popover_open,
+            s.accounts.clone(),
         )
     };
 
@@ -264,7 +274,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
     // Avatar chính mình 42×42 + chấm xanh online 10px ở góc dưới-phải.
     // Bấm mở thẻ hồ sơ cá nhân qua `social_actions::open_person_card`.
     let st_me = store.clone();
-    let uid_click = my_uid;
+    let uid_click = my_uid.clone();
     let name_click = me_name;
     let av_click = avatar.clone();
     let me_ring = if pal.is_dark {
@@ -676,7 +686,281 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
 
     let _ = rail_tab_label(current_tab, lang);
 
-    div()
+    let btn_lock: Option<AnyElement> = has_app_lock_pin.then(|| {
+        let st_lock = store.clone();
+        let lock_tip: SharedString = t(lang, "Khoá ứng dụng (Ctrl+L)", "Lock app (Ctrl+L)").into();
+        let (lk_bg, lk_border, lk_fg, lk_hover) = (
+            if pal.is_dark {
+                hexa(0x0b7cff, 0.09)
+            } else {
+                hexa(0xffffff, 0.14)
+            },
+            if pal.is_dark {
+                hexa(0x0b7cff, 0.18)
+            } else {
+                hexa(0xffffff, 0.24)
+            },
+            if pal.is_dark {
+                pal.accent_fg
+            } else {
+                hex(0xffffff)
+            },
+            if pal.is_dark {
+                hexa(0x0b7cff, 0.22)
+            } else {
+                hexa(0xffffff, 0.22)
+            },
+        );
+        div()
+            .id("rail-btn-lock")
+            .size(px(38.0))
+            .rounded(px(11.0))
+            .bg(lk_bg)
+            .border_1()
+            .border_color(lk_border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .hover(move |s| s.bg(lk_hover))
+            .tooltip(move |window, cx| Tooltip::new(lock_tip.clone()).build(window, cx))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                st_lock.update(cx, |s, cx| {
+                    s.set_app_locked(true);
+                    cx.notify();
+                });
+            })
+            .child(icon(IconKind::Lock, 17.5, lk_fg))
+            .into_any_element()
+    });
+
+    // Nút Starred (tin nhắn đã đánh dấu sao ⭐).
+    let st_star = store.clone();
+    let star_tip: SharedString = t(lang, "Tin nhắn đã đánh dấu sao", "Starred messages").into();
+    let (star_bg, star_border, star_hover) = (
+        if pal.is_dark {
+            hexa(0x0b7cff, 0.09)
+        } else {
+            hexa(0xffffff, 0.14)
+        },
+        if pal.is_dark {
+            hexa(0x0b7cff, 0.18)
+        } else {
+            hexa(0xffffff, 0.24)
+        },
+        if pal.is_dark {
+            hexa(0x0b7cff, 0.22)
+        } else {
+            hexa(0xffffff, 0.22)
+        },
+    );
+    let btn_starred = div()
+        .id("rail-btn-starred")
+        .size(px(38.0))
+        .rounded(px(11.0))
+        .bg(star_bg)
+        .border_1()
+        .border_color(star_border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .hover(move |s| s.bg(star_hover))
+        .tooltip(move |window, cx| Tooltip::new(star_tip.clone()).build(window, cx))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            st_star.update(cx, |s, cx| {
+                s.close_popovers();
+                s.starred_filter_tid = None;
+                s.starred_open = true;
+                cx.notify();
+            });
+        })
+        .child(icon(IconKind::Star, 17.5, hex(0xf59e0b)));
+
+    // Nút Không làm phiền (DND) — mở popover chọn nhanh 1g / 4g / đến 07:00 / Tắt.
+    let st_dnd = store.clone();
+    let dnd_tip: SharedString = if dnd_active {
+        t(lang, "Không làm phiền (đang bật)", "Do Not Disturb (on)").into()
+    } else {
+        t(lang, "Không làm phiền", "Do Not Disturb").into()
+    };
+    let (dnd_bg, dnd_border, dnd_fg, dnd_hover) = if dnd_active || dnd_popover_open {
+        (
+            hexa(0xf59e0b, if pal.is_dark { 0.22 } else { 0.30 }),
+            hexa(0xf59e0b, 0.55),
+            if pal.is_dark {
+                hex(0xfbbf24)
+            } else {
+                hex(0xffffff)
+            },
+            hexa(0xf59e0b, 0.34),
+        )
+    } else {
+        (
+            if pal.is_dark {
+                hexa(0x0b7cff, 0.09)
+            } else {
+                hexa(0xffffff, 0.14)
+            },
+            if pal.is_dark {
+                hexa(0x0b7cff, 0.18)
+            } else {
+                hexa(0xffffff, 0.24)
+            },
+            if pal.is_dark {
+                pal.accent_fg
+            } else {
+                hex(0xffffff)
+            },
+            if pal.is_dark {
+                hexa(0x0b7cff, 0.22)
+            } else {
+                hexa(0xffffff, 0.22)
+            },
+        )
+    };
+    let mut btn_dnd = div()
+        .id("rail-btn-dnd")
+        .relative()
+        .size(px(38.0))
+        .rounded(px(11.0))
+        .bg(dnd_bg)
+        .border_1()
+        .border_color(dnd_border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .hover(move |s| s.bg(dnd_hover))
+        .tooltip(move |window, cx| Tooltip::new(dnd_tip.clone()).build(window, cx))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            st_dnd.update(cx, |s, cx| {
+                let next = !s.dnd_popover_open;
+                s.close_popovers();
+                s.dnd_popover_open = next;
+                cx.notify();
+            });
+        })
+        .child(icon(IconKind::Moon, 17.5, dnd_fg));
+    if dnd_active {
+        btn_dnd = btn_dnd.child(
+            div()
+                .absolute()
+                .top(px(5.0))
+                .right(px(5.0))
+                .size(px(8.0))
+                .rounded_full()
+                .bg(hex(0xf59e0b))
+                .border_1()
+                .border_color(pal.rail),
+        );
+    }
+
+    // Các tài khoản phụ đang chạy song song + nút "+" thêm tài khoản QR.
+    let mut acc_strip = div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(5.0))
+        .mb(px(4.0));
+    for (idx, acc) in accounts.iter().enumerate() {
+        if acc.uid == my_uid {
+            continue;
+        }
+        let acc_label = if acc.name.trim().is_empty() {
+            acc.uid.clone()
+        } else {
+            acc.name.clone()
+        };
+        let tip: SharedString = format!("{acc_label} (Ctrl+{})", idx + 1).into();
+        let target_uid = acc.uid.clone();
+        let st_sw = store.clone();
+        let mut chip = div()
+            .id(gpui::ElementId::Name(SharedString::from(format!(
+                "rail-acc-{}",
+                acc.uid
+            ))))
+            .relative()
+            .size(px(34.0))
+            .rounded_full()
+            .border_1()
+            .border_color(hexa(0xffffff, 0.25))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .hover(move |s| s.bg(pal.rail_hover))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                events::switch_account(st_sw.clone(), target_uid.clone(), cx);
+            })
+            .child(render_avatar(
+                store,
+                &acc.avatar,
+                &acc_label,
+                30.0,
+                false,
+                pal,
+                cx,
+            ));
+        if let Some(b_lbl) = format_badge(acc.unread) {
+            chip = chip.child(
+                div()
+                    .absolute()
+                    .top(px(-2.0))
+                    .right(px(-3.0))
+                    .child(
+                        count_badge(b_lbl, pal.badge, hex(0xffffff), true)
+                            .h(px(14.0))
+                            .min_w(px(14.0))
+                            .text_size(px(8.5))
+                            .border_1()
+                            .border_color(pal.rail),
+                    ),
+            );
+        }
+        acc_strip = acc_strip.child(chip);
+    }
+    let st_add = store.clone();
+    let add_tip: SharedString = t(lang, "Thêm tài khoản Zalo", "Add Zalo account").into();
+    let add_btn = div()
+        .id("rail-btn-add-account")
+        .size(px(28.0))
+        .rounded_full()
+        .bg(if pal.is_dark {
+            hexa(0x0b7cff, 0.14)
+        } else {
+            hexa(0xffffff, 0.18)
+        })
+        .border_1()
+        .border_color(if pal.is_dark {
+            hexa(0x0b7cff, 0.28)
+        } else {
+            hexa(0xffffff, 0.30)
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .hover(move |s| s.bg(pal.rail_hover))
+        .tooltip(move |window, cx| Tooltip::new(add_tip.clone()).build(window, cx))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            events::start_add_account_qr(st_add.clone(), cx);
+        })
+        .child(icon(IconKind::UserPlus, 14.0, if pal.is_dark { pal.accent_fg } else { hex(0xffffff) }));
+    acc_strip = acc_strip.child(add_btn);
+
+    let mut rail_col = div()
         .id("main-rail")
         .w(px(64.0))
         .h_full()
@@ -690,11 +974,18 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         .py(px(12.0))
         .gap(px(5.0))
         .child(me_btn)
+        .child(acc_strip)
         .child(tab_chat)
         .child(tab_contacts)
         .child(tab_notifs)
         .child(tab_trash)
+        .child(btn_starred)
         .child(div().flex_1())
+        .child(btn_dnd);
+    if let Some(lk) = btn_lock {
+        rail_col = rail_col.child(lk);
+    }
+    rail_col
         .child(btn_sync)
         .child(btn_settings)
         .into_any_element()

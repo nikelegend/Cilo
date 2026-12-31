@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gpui::{App, AsyncApp, Context, Entity};
+use gpui::{App, AsyncApp, Context, Entity, Window};
 use serde_json::{json, Value};
 
 use crate::api;
@@ -438,6 +438,29 @@ pub fn load_me(store: Entity<AppStore>, cx: &mut App) {
             }
             if !me.uid.is_empty() && s.my_uid.is_empty() {
                 s.my_uid = me.uid.clone();
+            }
+            let uid_meta = if !me.uid.is_empty() {
+                me.uid.clone()
+            } else {
+                s.my_uid.clone()
+            };
+            if !uid_meta.is_empty() {
+                api::update_account_meta(&uid_meta, &me.name, &me.avatar);
+                if let Some(acc) = s.accounts.iter_mut().find(|a| a.uid == uid_meta) {
+                    if !me.name.trim().is_empty() {
+                        acc.name = me.name.clone();
+                    }
+                    if !me.avatar.trim().is_empty() {
+                        acc.avatar = me.avatar.clone();
+                    }
+                } else {
+                    s.accounts.push(crate::app::store::AccountUiItem {
+                        uid: uid_meta,
+                        name: me.name.clone(),
+                        avatar: me.avatar.clone(),
+                        unread: s.unread_total(),
+                    });
+                }
             }
             s.me = me;
             cx.notify();
@@ -1008,7 +1031,13 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
             .map(|t| !t.group && !t.oa && !t.cloud)
             .unwrap_or(false);
 
+        s.save_active_draft();
+        let restored_draft = s.drafts.get(&tid).cloned().unwrap_or_default();
+        s.draft = restored_draft.clone();
+        s.composer_fmt.clear_content();
+        s.rich_styles_json = None;
         s.active = Some(tid.clone());
+        cx.emit(AppEvent::ComposerSetDraft(restored_draft));
         cx.emit(AppEvent::FocusComposer);
         cx.notify();
         (s.session_gen, seq, is_plain_friend, cleared_unread)
@@ -1911,6 +1940,9 @@ pub fn send_text_now(store: Entity<AppStore>, cx: &mut App) {
         store.update(cx, |s, cx| {
             s.pending_attachments.clear();
             s.draft.clear();
+            if let Some(tid) = s.active.clone() {
+                s.clear_draft_for(&tid);
+            }
             s.rich_styles_json = None;
             cx.emit(AppEvent::ComposerSetDraft(String::new()));
             cx.notify();
@@ -2122,6 +2154,7 @@ pub fn send_text_payload(
         };
 
         s.draft.clear();
+        s.clear_draft_for(&tid);
         s.composer_fmt.clear_content();
         s.rich_styles_json = None;
         s.sticker_open = false;
@@ -2381,6 +2414,183 @@ pub fn pick_image(store: Entity<AppStore>, cx: &mut App) {
 /// Gửi nhanh biểu tượng Like 👍 khi ô soạn tin trống.
 pub fn send_quick_like(store: Entity<AppStore>, cx: &mut App) {
     send_text_payload(store, "👍".to_string(), None, cx);
+}
+
+#[cfg(target_os = "windows")]
+fn clipboard_image_signature(img: &arboard::ImageData<'_>) -> (usize, usize, u64) {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    img.width.hash(&mut hasher);
+    img.height.hash(&mut hasher);
+    let len = img.bytes.len();
+    len.hash(&mut hasher);
+    if len <= 256 {
+        img.bytes.as_ref().hash(&mut hasher);
+    } else {
+        let step = (len / 64).max(1);
+        for chunk_idx in (0..len).step_by(step) {
+            img.bytes[chunk_idx].hash(&mut hasher);
+        }
+    }
+    (img.width, img.height, hasher.finish())
+}
+
+fn capture_region_blocking(hide_cilo: bool) -> Result<Option<String>, String> {
+    if hide_cilo {
+        std::thread::sleep(Duration::from_millis(320));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let prev_sig = arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut cb| cb.get_image().ok())
+            .map(|img| clipboard_image_signature(&img));
+
+        if open::that("ms-screenclip:").is_err() {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg("ms-screenclip:")
+                .spawn();
+        }
+
+        // Poll clipboard tối đa 45 giây (180 × 250ms) chờ ảnh vùng vừa chụp.
+        for _ in 0..180 {
+            std::thread::sleep(Duration::from_millis(250));
+            let Ok(mut cb) = arboard::Clipboard::new() else {
+                continue;
+            };
+            let Ok(img) = cb.get_image() else {
+                continue;
+            };
+            let sig = clipboard_image_signature(&img);
+            if Some(sig) == prev_sig || img.width == 0 || img.height == 0 {
+                continue;
+            }
+            let Some(rgba) = image::RgbaImage::from_raw(
+                img.width as u32,
+                img.height as u32,
+                img.bytes.into_owned(),
+            ) else {
+                return Err("Không giải mã được ảnh chụp màn hình".into());
+            };
+            let path = std::env::temp_dir().join(format!("cilo-snip-{}.png", now_ms()));
+            rgba.save(&path)
+                .map_err(|e| format!("Không lưu được ảnh chụp màn hình: {e}"))?;
+            return Ok(Some(path.to_string_lossy().into_owned()));
+        }
+        Ok(None)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let path = std::env::temp_dir().join(format!("cilo-snip-{}.png", now_ms()));
+        let path_str = path.to_string_lossy().into_owned();
+        let status = std::process::Command::new("screencapture")
+            .args(["-i", &path_str])
+            .status()
+            .map_err(|e| format!("Không chạy được screencapture: {e}"))?;
+        if status.success() && path.metadata().is_ok_and(|m| m.len() > 0) {
+            Ok(Some(path_str))
+        } else {
+            let _ = std::fs::remove_file(&path);
+            Ok(None)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let path = std::env::temp_dir().join(format!("cilo-snip-{}.png", now_ms()));
+        let path_str = path.to_string_lossy().into_owned();
+        let candidates: Vec<(&str, Vec<&str>)> = vec![
+            (
+                "sh",
+                vec!["-c", "command -v grim >/dev/null && command -v slurp >/dev/null && grim -g \"$(slurp)\" \"$1\"", "_", &path_str],
+            ),
+            ("spectacle", vec!["-r", "-b", "-n", "-o", &path_str]),
+            ("gnome-screenshot", vec!["-a", "-f", &path_str]),
+            ("xfce4-screenshooter", vec!["-r", "-s", &path_str]),
+            ("scrot", vec!["-s", &path_str]),
+            ("import", vec![&path_str]),
+        ];
+        for (bin, args) in candidates {
+            let Ok(status) = std::process::Command::new(bin).args(&args).status() else {
+                continue;
+            };
+            if status.success() && path.metadata().is_ok_and(|m| m.len() > 0) {
+                return Ok(Some(path_str));
+            }
+            if path.metadata().is_ok_and(|m| m.len() == 0) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        Ok(None)
+    }
+}
+
+/// Chụp vùng màn hình và đính kèm ngay vào ô soạn tin (`hide_cilo = true` để ẩn cửa sổ Cilo khi chụp).
+pub fn capture_screenshot_now(
+    store: Entity<AppStore>,
+    hide_cilo: bool,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    let can_start = store.update(cx, |s, cx| {
+        if !s.logged_in || s.app_locked || s.active.is_none() || s.screenshot_busy {
+            return false;
+        }
+        s.screenshot_busy = true;
+        let msg = i18n::t(
+            s.lang(),
+            "Đang mở công cụ chụp màn hình…",
+            "Opening screenshot tool…",
+        );
+        s.show_toast(msg, false, cx);
+        true
+    });
+    if !can_start {
+        return;
+    }
+
+    if hide_cilo {
+        if let Some(w) = window {
+            w.minimize_window();
+        }
+    }
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res = spawn_bg(async move {
+            tokio::task::spawn_blocking(move || capture_region_blocking(hide_cilo))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+
+        cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                s.screenshot_busy = false;
+                cx.emit(AppEvent::FocusMainWindow);
+                cx.emit(AppEvent::FocusComposer);
+                cx.notify();
+            });
+            match res {
+                Ok(Some(path)) => {
+                    queue_pending_files(store.clone(), vec![path], cx);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    store.update(cx, |s, cx| s.show_toast(err, true, cx));
+                }
+            }
+        });
+    })
+    .detach();
 }
 
 /// Đọc ảnh hoặc danh sách tệp từ clipboard và đưa vào thanh đính kèm preview.

@@ -97,6 +97,10 @@ pub fn set_video_device(core: &AppCore, path: &str) {
     call_engine::save_camera_device_pref(&core.data_dir, path);
 }
 
+pub fn restart_camera_if_on(core: &AppCore) -> bool {
+    call_engine::restart_camera_if_on(core)
+}
+
 /// Cuộc gọi đến đang đổ chuông (nếu có).
 pub fn incoming(core: &AppCore) -> Option<Value> {
     call_engine::incoming(core)

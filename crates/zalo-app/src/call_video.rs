@@ -566,6 +566,258 @@ pub fn start_stream_with_preview(
     });
 }
 
+/// Tiến trình giải mã `ffmpeg` H.264/HEVC → MJPEG theo từng khung cho Windows/macOS (hoặc
+/// khi thiếu `libavcodec` FFI). Tự động dọn sạch tiến trình con (`kill` + `wait`) khi `Drop`.
+struct FfmpegMjpegPipe {
+    stdin: Option<std::process::ChildStdin>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    hevc: bool,
+}
+
+impl FfmpegMjpegPipe {
+    fn spawn(
+        hevc: bool,
+        max_dim: u32,
+        quality: u8,
+        min_interval: Duration,
+        mut on_frame: impl FnMut(Vec<u8>, u32, u32) + Send + 'static,
+    ) -> Option<Self> {
+        let fmt = if hevc { "hevc" } else { "h264" };
+        let q_str = quality.clamp(2, 31).to_string();
+        let mut ff_cmd = Command::new(zalo_media::video::ffmpeg_executable());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt as _;
+            ff_cmd.creation_flags(0x0800_0000);
+        }
+        ff_cmd.args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-probesize",
+            "4096",
+            "-analyzeduration",
+            "0",
+            "-flags",
+            "low_delay",
+            "-threads",
+            "1",
+            "-f",
+            fmt,
+            "-i",
+            "-",
+        ]);
+        if max_dim > 0 {
+            let vf = format!(
+                "scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease,format=yuvj420p"
+            );
+            ff_cmd.args(["-vf", &vf]);
+        } else {
+            ff_cmd.args(["-pix_fmt", "yuvj420p"]);
+        }
+        ff_cmd.args([
+            "-strict",
+            "unofficial",
+            "-flush_packets",
+            "1",
+            "-f",
+            "mjpeg",
+            "-q:v",
+            &q_str,
+            "-",
+        ]);
+        let mut child = ff_cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        let mut stdout = child.stdout.take()?;
+        let child_arc = Arc::new(Mutex::new(Some(child)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_r = stop.clone();
+        let reader = std::thread::spawn(move || {
+            let mut acc: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 16384];
+            let mut last = Instant::now() - min_interval;
+            while !stop_r.load(Ordering::Relaxed) {
+                let n = match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                acc.extend_from_slice(&buf[..n]);
+                loop {
+                    let Some(soi) = acc.windows(2).position(|w| w == [0xFF, 0xD8]) else {
+                        if acc.len() > 1 {
+                            acc.drain(..acc.len() - 1);
+                        }
+                        break;
+                    };
+                    if soi > 0 {
+                        acc.drain(..soi);
+                    }
+                    let Some(eoi) = acc.windows(2).position(|w| w == [0xFF, 0xD9]) else {
+                        break;
+                    };
+                    let end = eoi + 2;
+                    let frame = acc[..end].to_vec();
+                    acc.drain(..end);
+                    if last.elapsed() < min_interval {
+                        continue;
+                    }
+                    last = Instant::now();
+                    let (w, h) = jpeg_dimensions(&frame);
+                    on_frame(frame, w, h);
+                }
+            }
+        });
+        Some(Self {
+            stdin: Some(stdin),
+            child: child_arc,
+            reader: Some(reader),
+            stop,
+            hevc,
+        })
+    }
+
+    fn write_packet(&mut self, data: &[u8]) -> bool {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return false;
+        };
+        if stdin.write_all(data).is_err() {
+            return false;
+        }
+        stdin.flush().is_ok()
+    }
+
+    #[cfg(test)]
+    fn close_and_join(mut self) {
+        drop(self.stdin.take());
+        if let Some(h) = self.reader.take() {
+            let _ = h.join();
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(mut c) = self.child.lock().unwrap().take() {
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for FfmpegMjpegPipe {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        drop(self.stdin.take());
+        if let Some(mut c) = self.child.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Some(h) = self.reader.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn spawn_local_preview_thread(
+    core_prev: Arc<AppCore>,
+    stop_prev: Arc<AtomicBool>,
+    cam_stop_prev: Option<Arc<AtomicBool>>,
+    prev_rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    slot: &'static str,
+    event_name: &'static str,
+    call_id_json: serde_json::Value,
+    max_dim: u32,
+    quality_str: &'static str,
+    min_interval: Duration,
+) {
+    let jpeg_q = match max_dim {
+        0..=420 => 6u8,
+        _ => 5u8,
+    };
+    let should_stop = move || {
+        stop_prev.load(Ordering::Relaxed)
+            || cam_stop_prev
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Relaxed))
+    };
+    std::thread::spawn(move || {
+        let mut preview_dec = LiveVideoDecoder::new(false).ok();
+        let mut ff_pipe: Option<FfmpegMjpegPipe> = None;
+        let mut last_prev = Instant::now() - Duration::from_secs(1);
+        while !should_stop() {
+            match prev_rx.recv_timeout(Duration::from_millis(120)) {
+                Ok(au) => {
+                    if let Some(dec) = preview_dec.as_mut() {
+                        if let Some(df) = dec.decode_rgba_scaled(&au, max_dim) {
+                            if last_prev.elapsed() >= min_interval {
+                                if let Some(seq) = store_decoded_rgba(
+                                    slot,
+                                    &df.rgba,
+                                    df.width,
+                                    df.height,
+                                    quality_str,
+                                ) {
+                                    last_prev = Instant::now();
+                                    core_prev.emit(
+                                        event_name,
+                                        json!({
+                                            "call_id": call_id_json,
+                                            "slot": slot,
+                                            "seq": seq,
+                                            "width": df.width,
+                                            "height": df.height,
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        if ff_pipe.is_none() {
+                            let c_cb = core_prev.clone();
+                            let cid_cb = call_id_json.clone();
+                            ff_pipe = FfmpegMjpegPipe::spawn(
+                                false,
+                                max_dim,
+                                jpeg_q,
+                                min_interval,
+                                move |frame, w, h| {
+                                    let seq = store_live_frame(slot, w, h, frame);
+                                    c_cb.emit(
+                                        event_name,
+                                        json!({
+                                            "call_id": cid_cb,
+                                            "slot": slot,
+                                            "seq": seq,
+                                            "width": w,
+                                            "height": h,
+                                        }),
+                                    );
+                                },
+                            );
+                        }
+                        if let Some(pipe) = ff_pipe.as_mut() {
+                            if !pipe.write_packet(&au) {
+                                ff_pipe = None;
+                            }
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        drop(ff_pipe);
+        clear_live_frame(slot);
+        core_prev.emit(
+            event_name,
+            json!({ "call_id": call_id_json, "slot": slot, "seq": 0, "width": 0, "height": 0 }),
+        );
+    });
+}
+
 fn run_1v1_capture_loop(
     core: Arc<AppCore>,
     call_id: u64,
@@ -578,50 +830,18 @@ fn run_1v1_capture_loop(
         // Tách giải mã preview cục bộ sang luồng riêng (bounded channel = 2) giống cuộc gọi nhóm
         // để không bao giờ gây trễ hay tắc đường gửi H.264 sang điện thoại.
         let (prev_tx, prev_rx) = sync_channel::<Vec<u8>>(2);
-        let core_prev = core.clone();
-        let stop_prev = stop.clone();
-        std::thread::spawn(move || {
-            let mut preview_dec = LiveVideoDecoder::new(false).ok();
-            let mut last_prev = Instant::now() - Duration::from_secs(1);
-            while !stop_prev.load(Ordering::Relaxed) {
-                match prev_rx.recv_timeout(Duration::from_millis(120)) {
-                    Ok(au) => {
-                        if let Some(dec) = preview_dec.as_mut() {
-                            if let Some(df) = dec.decode_rgba_scaled(&au, 360) {
-                                if last_prev.elapsed() >= Duration::from_millis(40) {
-                                    if let Some(seq) = store_decoded_rgba(
-                                        "1v1-local",
-                                        &df.rgba,
-                                        df.width,
-                                        df.height,
-                                        "76",
-                                    ) {
-                                        last_prev = Instant::now();
-                                        core_prev.emit(
-                                            "call-local-video",
-                                            json!({
-                                                "call_id": call_id,
-                                                "slot": "1v1-local",
-                                                "seq": seq,
-                                                "width": df.width,
-                                                "height": df.height,
-                                            }),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                }
-            }
-            clear_live_frame("1v1-local");
-            core_prev.emit(
-                "call-local-video",
-                json!({ "call_id": call_id, "slot": "1v1-local", "seq": 0, "width": 0, "height": 0 }),
-            );
-        });
+        spawn_local_preview_thread(
+            core.clone(),
+            stop.clone(),
+            None,
+            prev_rx,
+            "1v1-local",
+            "call-local-video",
+            json!(call_id),
+            360,
+            "76",
+            Duration::from_millis(40),
+        );
 
         let t0 = Instant::now();
         let frame_step_us = 1_000_000u64 / fps.clamp(10, 30) as u64;
@@ -690,52 +910,18 @@ pub fn start_capture_to_with_preview(
         // Tách giải mã preview cục bộ sang luồng riêng (bounded channel = 2) để không bao giờ
         // chặn hoặc tăng độ trễ trên đường đẩy H.264 sang SFU/điện thoại.
         let (prev_tx, prev_rx) = sync_channel::<Vec<u8>>(2);
-        let core_prev = core.clone();
-        let cid_prev = call_id.clone();
-        let stop_prev = stop.clone();
-        let cam_stop_prev = cam_stop.clone();
-        std::thread::spawn(move || {
-            let mut preview_dec = LiveVideoDecoder::new(false).ok();
-            let mut last_prev = Instant::now() - Duration::from_secs(1);
-            while !stop_prev.load(Ordering::Relaxed) && !cam_stop_prev.load(Ordering::Relaxed) {
-                match prev_rx.recv_timeout(Duration::from_millis(120)) {
-                    Ok(au) => {
-                        if let Some(dec) = preview_dec.as_mut() {
-                            if let Some(df) = dec.decode_rgba_scaled(&au, 420) {
-                                if last_prev.elapsed() >= Duration::from_millis(40) {
-                                    if let Some(seq) = store_decoded_rgba(
-                                        "grp-local",
-                                        &df.rgba,
-                                        df.width,
-                                        df.height,
-                                        "76",
-                                    ) {
-                                        last_prev = Instant::now();
-                                        core_prev.emit(
-                                            "group-call-local-video",
-                                            json!({
-                                                "call_id": cid_prev,
-                                                "slot": "grp-local",
-                                                "seq": seq,
-                                                "width": df.width,
-                                                "height": df.height,
-                                            }),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                }
-            }
-            clear_live_frame("grp-local");
-            core_prev.emit(
-                "group-call-local-video",
-                json!({ "call_id": cid_prev, "slot": "grp-local", "seq": 0, "width": 0, "height": 0 }),
-            );
-        });
+        spawn_local_preview_thread(
+            core.clone(),
+            stop.clone(),
+            Some(cam_stop.clone()),
+            prev_rx,
+            "grp-local",
+            "group-call-local-video",
+            json!(call_id),
+            420,
+            "76",
+            Duration::from_millis(40),
+        );
 
         let t0 = Instant::now();
         let frame_step_us = 1_000_000u64 / fps.clamp(12, 30) as u64;
@@ -788,52 +974,18 @@ pub fn start_screen_capture_to_with_preview(
 ) {
     std::thread::spawn(move || {
         let (prev_tx, prev_rx) = sync_channel::<Vec<u8>>(2);
-        let core_prev = core.clone();
-        let cid_prev = call_id.clone();
-        let stop_prev = stop.clone();
-        let scr_stop_prev = screen_stop.clone();
-        std::thread::spawn(move || {
-            let mut preview_dec = LiveVideoDecoder::new(false).ok();
-            let mut last_prev = Instant::now() - Duration::from_secs(1);
-            while !stop_prev.load(Ordering::Relaxed) && !scr_stop_prev.load(Ordering::Relaxed) {
-                match prev_rx.recv_timeout(Duration::from_millis(120)) {
-                    Ok(au) => {
-                        if let Some(dec) = preview_dec.as_mut() {
-                            if let Some(df) = dec.decode_rgba_scaled(&au, 640) {
-                                if last_prev.elapsed() >= Duration::from_millis(60) {
-                                    if let Some(seq) = store_decoded_rgba(
-                                        "grp-local",
-                                        &df.rgba,
-                                        df.width,
-                                        df.height,
-                                        "78",
-                                    ) {
-                                        last_prev = Instant::now();
-                                        core_prev.emit(
-                                            "group-call-local-video",
-                                            json!({
-                                                "call_id": cid_prev,
-                                                "slot": "grp-local",
-                                                "seq": seq,
-                                                "width": df.width,
-                                                "height": df.height,
-                                            }),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                }
-            }
-            clear_live_frame("grp-local");
-            core_prev.emit(
-                "group-call-local-video",
-                json!({ "call_id": cid_prev, "slot": "grp-local", "seq": 0, "width": 0, "height": 0 }),
-            );
-        });
+        spawn_local_preview_thread(
+            core.clone(),
+            stop.clone(),
+            Some(screen_stop.clone()),
+            prev_rx,
+            "grp-local",
+            "group-call-local-video",
+            json!(call_id),
+            640,
+            "78",
+            Duration::from_millis(60),
+        );
 
         let t0 = Instant::now();
         let frame_step_us = 1_000_000u64 / fps.clamp(8, 30) as u64;
@@ -985,115 +1137,67 @@ fn video_pipe_with_id(
         return Some(tx);
     }
 
-    // Fallback: `ffmpeg` với cờ độ trễ thấp (`-fflags nobuffer -flags low_delay -probesize 32`).
-    let mut ff_cmd = Command::new(zalo_media::video::ffmpeg_executable());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt as _;
-        ff_cmd.creation_flags(0x0800_0000);
-    }
-    let mut child = ff_cmd
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-fflags",
-            "nobuffer",
-            "-flags",
-            "low_delay",
-            "-probesize",
-            "32",
-            "-analyzeduration",
-            "0",
-            "-f",
-            "h264",
-            "-i",
-            "-",
-            "-f",
-            "mjpeg",
-            "-q:v",
-            "5",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdin = child.stdin.take()?;
-    let mut stdout = child.stdout.take()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    // Fallback: `ffmpeg` H.264/HEVC → MJPEG (tương thích FFmpeg 9.1+, tự đổi codec, tự kill khi stop).
     let (tx, rx) = sync_channel::<(Vec<u8>, bool)>(16);
+    let max_dim: u32 = if extra.is_some() { 960 } else { 1920 };
     std::thread::spawn(move || {
-        while let Ok((data, _hevc)) = rx.recv() {
-            if stdin.write_all(&data).is_err() {
-                break;
-            }
-            let _ = stdin.flush();
-        }
-    });
-    std::thread::spawn(move || {
-        let mut acc: Vec<u8> = Vec::new();
-        let mut buf = [0u8; 16384];
-        let mut last = Instant::now() - Duration::from_secs(1);
+        let mut ff_pipe: Option<FfmpegMjpegPipe> = None;
         while !stop.load(Ordering::Relaxed) {
-            let n = match stdout.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            acc.extend_from_slice(&buf[..n]);
-            loop {
-                let Some(soi) = acc.windows(2).position(|w| w == [0xFF, 0xD8]) else {
-                    if acc.len() > 1 {
-                        acc.drain(..acc.len() - 1);
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok((data, hevc)) => {
+                    if ff_pipe.as_ref().is_some_and(|p| p.hevc != hevc) {
+                        ff_pipe = None;
                     }
-                    break;
-                };
-                if soi > 0 {
-                    acc.drain(..soi);
+                    if ff_pipe.is_none() {
+                        let core_cb = core.clone();
+                        let extra_cb = extra.clone();
+                        ff_pipe = FfmpegMjpegPipe::spawn(
+                            hevc,
+                            max_dim,
+                            5,
+                            Duration::from_millis(40),
+                            move |frame, w, h| {
+                                if let Some((cid, ssrc)) = &extra_cb {
+                                    let slot = format!("grp-{ssrc}");
+                                    let seq = store_live_frame(&slot, w, h, frame);
+                                    core_cb.emit(
+                                        "group-call-video",
+                                        json!({
+                                            "call_id": cid,
+                                            "ssrc": ssrc,
+                                            "slot": slot,
+                                            "seq": seq,
+                                            "width": w,
+                                            "height": h,
+                                        }),
+                                    );
+                                } else {
+                                    let seq = store_live_frame("1v1-peer", w, h, frame);
+                                    core_cb.emit(
+                                        "call-video",
+                                        json!({
+                                            "call_id": call_id,
+                                            "slot": "1v1-peer",
+                                            "seq": seq,
+                                            "width": w,
+                                            "height": h,
+                                        }),
+                                    );
+                                }
+                            },
+                        );
+                    }
+                    if let Some(pipe) = ff_pipe.as_mut() {
+                        if !pipe.write_packet(&data) {
+                            ff_pipe = None;
+                        }
+                    }
                 }
-                let Some(eoi) = acc.windows(2).position(|w| w == [0xFF, 0xD9]) else {
-                    break;
-                };
-                let end = eoi + 2;
-                let frame = acc[..end].to_vec();
-                acc.drain(..end);
-                if last.elapsed() < Duration::from_millis(40) {
-                    continue;
-                }
-                last = Instant::now();
-                let (w, h) = jpeg_dimensions(&frame);
-                if let Some((cid, ssrc)) = &extra {
-                    let slot = format!("grp-{ssrc}");
-                    let seq = store_live_frame(&slot, w, h, frame);
-                    core.emit(
-                        "group-call-video",
-                        json!({
-                            "call_id": cid,
-                            "ssrc": ssrc,
-                            "slot": slot,
-                            "seq": seq,
-                            "width": w,
-                            "height": h,
-                        }),
-                    );
-                } else {
-                    let seq = store_live_frame("1v1-peer", w, h, frame);
-                    core.emit(
-                        "call-video",
-                        json!({
-                            "call_id": call_id,
-                            "slot": "1v1-peer",
-                            "seq": seq,
-                            "width": w,
-                            "height": h,
-                        }),
-                    );
-                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
+        drop(ff_pipe);
     });
     Some(tx)
 }
@@ -1751,5 +1855,76 @@ mod tests {
         assert_eq!(mac_cams.len(), 1);
         assert_eq!(mac_cams[0].path, "0:none");
         assert_eq!(mac_cams[0].label, "FaceTime HD Camera");
+    }
+
+    #[test]
+    fn ffmpeg_mjpeg_pipe_decodes_h264_annexb_with_dimensions() {
+        let ff = zalo_media::video::ffmpeg_executable();
+        if Command::new(&ff).arg("-version").output().is_err() {
+            return;
+        }
+        let mut gen = Command::new(&ff);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt as _;
+            gen.creation_flags(0x0800_0000);
+        }
+        let out = gen
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x240:rate=15",
+                "-t",
+                "1",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-profile:v",
+                "baseline",
+                "-pix_fmt",
+                "yuv420p",
+                "-x264-params",
+                "aud=1:repeat-headers=1:annexb=1:bframes=0",
+                "-f",
+                "h264",
+                "-",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .expect("generate h264");
+        assert!(out.status.success() && !out.stdout.is_empty());
+
+        let got = Arc::new(Mutex::new(Vec::<(u32, u32, usize)>::new()));
+        let got_cb = got.clone();
+        let mut pipe = FfmpegMjpegPipe::spawn(
+            false,
+            0,
+            5,
+            Duration::from_millis(0),
+            move |frame, w, h| {
+                assert_eq!(&frame[..2], &[0xFF, 0xD8]);
+                assert_eq!(&frame[frame.len() - 2..], &[0xFF, 0xD9]);
+                got_cb.lock().unwrap().push((w, h, frame.len()));
+            },
+        )
+        .expect("spawn FfmpegMjpegPipe");
+        assert!(pipe.write_packet(&out.stdout));
+        pipe.close_and_join();
+
+        let frames = got.lock().unwrap();
+        assert!(
+            !frames.is_empty(),
+            "FfmpegMjpegPipe phải giải mã ít nhất 1 khung JPEG từ H.264 Annex-B"
+        );
+        assert_eq!((frames[0].0, frames[0].1), (320, 240));
     }
 }

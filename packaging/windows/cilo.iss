@@ -3,7 +3,7 @@
 ; seamlessly without Administrator elevation prompts.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.9"
+  #define MyAppVersion "1.2.0"
 #endif
 
 [Setup]
@@ -43,7 +43,6 @@ Source: "..\..\target\release\cilo.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\cilo.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\cilo.png"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\cilo-windows-x64\bin\ffmpeg.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
-Source: "..\..\dist\cilo-windows-x64\bin\ffprobe.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\..\dist\cilo-windows-x64\bin\FFMPEG-LICENSE.txt"; DestDir: "{app}\bin"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]

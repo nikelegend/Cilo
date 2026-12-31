@@ -83,9 +83,8 @@ pub(crate) fn peek_session_uid(data_dir: &Path) -> Option<String> {
         .filter(|u| !u.trim().is_empty())
 }
 
-fn read_session(data_dir: &Path) -> Option<SessionFile> {
-    let path = session_path(data_dir);
-    let raw = std::fs::read(&path).ok()?;
+fn read_session_from_path(path: &Path) -> Option<SessionFile> {
+    let raw = std::fs::read(path).ok()?;
     match serde_json::from_slice::<SessionFile>(&raw) {
         Ok(s) if !s.uid.is_empty() => Some(s),
         Ok(_) => None,
@@ -97,11 +96,17 @@ fn read_session(data_dir: &Path) -> Option<SessionFile> {
     }
 }
 
-fn write_session(data_dir: &Path, sess: &SessionFile) -> Result<(), String> {
+fn read_session(data_dir: &Path) -> Option<SessionFile> {
+    read_session_from_path(&session_path(data_dir))
+}
+
+fn write_session_to_path(path: &Path, sess: &SessionFile) -> Result<(), String> {
     use std::io::Write as _;
 
-    let path = session_path(data_dir);
-    let tmp = data_dir.join(format!("{SESSION_FILE}.tmp"));
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
     let raw = serde_json::to_vec_pretty(sess).map_err(|e| e.to_string())?;
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).write(true).truncate(true);
@@ -128,8 +133,12 @@ fn write_session(data_dir: &Path, sess: &SessionFile) -> Result<(), String> {
         .and_then(|()| f.sync_all())
         .map_err(|e| format!("ghi {}: {e}", tmp.display()))?;
     drop(f);
-    std::fs::rename(&tmp, &path).map_err(|e| format!("đổi tên {}: {e}", path.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("đổi tên {}: {e}", path.display()))?;
     Ok(())
+}
+
+fn write_session(data_dir: &Path, sess: &SessionFile) -> Result<(), String> {
+    write_session_to_path(&session_path(data_dir), sess)
 }
 
 impl AppCore {
@@ -404,6 +413,14 @@ impl AppCore {
                     // Vẫn dùng được trong RAM; chỉ mất phiên khi khởi động lại.
                     eprintln!("[session] không ghi được session.json: {e}");
                 }
+                if let Some(acct_sess) =
+                    crate::accounts::account_session_path(&self.data_dir, &sess.uid)
+                {
+                    if let Err(e) = write_session_to_path(&acct_sess, &file) {
+                        eprintln!("[session] không ghi được accounts/{}/session.json: {e}", sess.uid);
+                    }
+                }
+                let _ = crate::accounts::upsert_account(&self.data_dir, &sess.uid, "", "", true);
 
                 {
                     if let Ok(mut ctx) = Self::lock(&self.ctx) {
@@ -466,6 +483,100 @@ impl AppCore {
                 self.emit_status(json!({"state": "error", "message": e.to_string()}));
             }
         }
+    }
+
+    /// Khôi phục một tài khoản cụ thể (`accounts/<uid>/session.json`) cho chế độ đa tài khoản.
+    pub async fn restore_for_uid(&self, target_uid: &str) -> Value {
+        let uid_owned = target_uid.trim().to_string();
+        if uid_owned.is_empty() {
+            return json!({"logged_in": false});
+        }
+        let data_dir = self.data_dir.clone();
+        let db = self.db.clone();
+        let loaded = tokio::task::spawn_blocking(move || {
+            let acct_path = crate::accounts::account_session_path(&data_dir, &uid_owned);
+            let mut sess = acct_path
+                .as_ref()
+                .and_then(|p| read_session_from_path(p))
+                .or_else(|| read_session(&data_dir).filter(|s| s.uid == uid_owned))?;
+            let save_path = acct_path.unwrap_or_else(|| session_path(&data_dir));
+            let master_key = crate::vault::load_or_create_master_key();
+
+            let (secret, cookies) = if let Some(ref enc) = sess.encrypted_secrets {
+                let mk = master_key?;
+                match crate::vault::decrypt_session_secrets(&mk, &sess.uid, enc) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        eprintln!("[session] {e}");
+                        return None;
+                    }
+                }
+            } else {
+                let secret = load_legacy_secret()
+                    .or_else(|| sess.secret_key.clone().filter(|s| !s.is_empty()))?;
+                let cookies = sess.cookies.clone();
+                if cookies.is_empty() {
+                    return None;
+                }
+                if let Some(mk) = master_key {
+                    if let Ok(enc) =
+                        crate::vault::encrypt_session_secrets(&mk, &sess.uid, &secret, &cookies)
+                    {
+                        sess.encrypted_secrets = Some(enc);
+                        sess.secret_key = None;
+                        sess.cookies.clear();
+                        let _ = write_session_to_path(&save_path, &sess);
+                    }
+                }
+                (secret, cookies)
+            };
+
+            if secret.is_empty() || cookies.is_empty() {
+                return None;
+            }
+            if let Err(e) = db.switch_account(&data_dir, &sess.uid) {
+                eprintln!("[session] không mở được DB riêng cho tài khoản {}: {e}", sess.uid);
+                return None;
+            }
+            Some((sess, secret, cookies))
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let Some((sess, secret, cookies)) = loaded else {
+            return json!({"logged_in": false});
+        };
+
+        self.bump_session_gen();
+        self.reset_account_caches();
+        {
+            let mut ctx = match Self::lock(&self.ctx) {
+                Ok(c) => c,
+                Err(_) => return json!({"logged_in": false}),
+            };
+            ctx.uid = Some(sess.uid.clone());
+            ctx.secret_key = Some(secret);
+            ctx.imei = sess.imei.clone();
+        }
+        if let Ok(mut c) = Self::lock(&self.cookies) {
+            *c = cookies.clone();
+        }
+        if let Ok(mut sm) = Self::lock(&self.service_map) {
+            *sm = sess.service_map.clone();
+        }
+        if let Ok(mut ws) = Self::lock(&self.zpw_ws) {
+            *ws = sess.zpw_ws.clone();
+        }
+
+        let core_arc = Arc::new(self.clone());
+        crate::live::start(Arc::clone(&core_arc));
+        tokio::spawn(async move {
+            if matches!(core_arc.validate_session().await, Some(false)) {
+                core_arc.force_logout();
+            }
+        });
+        json!({"logged_in": true, "uid": sess.uid})
     }
 
     /// Trạng thái phiên: RAM → `session.json` (keyring/migrate) → validate API nhẹ.
@@ -651,6 +762,7 @@ impl AppCore {
 
     /// Xoá phiên khi server báo hết hạn; emit `session-expired`.
     pub(crate) fn force_logout(&self) {
+        let uid = self.current_uid().or_else(|| self.db.current_owner_uid());
         self.bump_session_gen();
         self.set_cancel(true);
         let _ = self.call.hangup();
@@ -659,9 +771,17 @@ impl AppCore {
         self.stop_live();
         let _ = self.clear_session_state();
         let _ = self.db.switch_to_empty();
-        if let Err(e) = std::fs::remove_file(session_path(&self.data_dir)) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("[session] không xoá được session.json: {e}");
+        if let Some(ref u) = uid {
+            if let Some(p) = crate::accounts::account_session_path(&self.data_dir, u) {
+                let _ = std::fs::remove_file(p);
+            }
+            let _ = crate::accounts::remove_account(&self.data_dir, u);
+        }
+        if uid.is_none() || peek_session_uid(&self.data_dir).as_deref() == uid.as_deref() {
+            if let Err(e) = std::fs::remove_file(session_path(&self.data_dir)) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("[session] không xoá được session.json: {e}");
+                }
             }
         }
         clear_legacy_secret();
@@ -670,6 +790,7 @@ impl AppCore {
 
     /// Đăng xuất. `wipe=true` xoá luôn toàn bộ DB, tệp (`files/`), ảnh đệm (`thumbs/`) và log của tài khoản hiện tại trên máy.
     pub async fn logout(&self, wipe: bool) -> Result<(), String> {
+        let uid = self.current_uid().or_else(|| self.db.current_owner_uid());
         let acct_dir = self.account_data_dir();
         // Báo máy chủ Zalo thu hồi phiên (`POST /api/v2/login/logOut`, 12743) best-effort trước khi xoá local.
         let _ = self.logout_server().await;
@@ -687,6 +808,12 @@ impl AppCore {
         // Đóng toàn bộ 3 kết nối SQLite (`conn`, `read_conn`, `search_conn`) trên `accounts/<uid>/zalo-lite.db`
         // TRƯỚC khi xoá thư mục tài khoản trên đĩa.
         let _ = self.db.switch_to_empty();
+        if let Some(ref u) = uid {
+            if let Some(p) = crate::accounts::account_session_path(&self.data_dir, u) {
+                let _ = std::fs::remove_file(p);
+            }
+            let _ = crate::accounts::remove_account(&self.data_dir, u);
+        }
         if wipe {
             let accounts_root = self.data_dir.join("accounts");
             if acct_dir != self.data_dir && acct_dir.starts_with(&accounts_root) {
@@ -701,13 +828,17 @@ impl AppCore {
                 "cilo-packs.json",
             ] {
                 let _ = std::fs::remove_file(acct_dir.join(name));
-                let _ = std::fs::remove_file(self.data_dir.join(name));
+                if uid.is_none() || peek_session_uid(&self.data_dir).as_deref() == uid.as_deref() {
+                    let _ = std::fs::remove_file(self.data_dir.join(name));
+                }
             }
         }
-        match std::fs::remove_file(session_path(&self.data_dir)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("xoá session.json: {e}")),
+        if uid.is_none() || peek_session_uid(&self.data_dir).as_deref() == uid.as_deref() {
+            match std::fs::remove_file(session_path(&self.data_dir)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("xoá session.json: {e}")),
+            }
         }
         clear_legacy_secret();
         if wipe {

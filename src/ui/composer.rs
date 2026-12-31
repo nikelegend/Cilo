@@ -173,7 +173,7 @@ fn combining_mark_backspace_utf16_range(
 }
 
 /// Gấp chữ tiếng Việt có dấu (cả NFC dựng sẵn lẫn NFD tổ hợp) về ASCII thường để khớp linh hoạt.
-fn fold_vi_ascii(s: &str) -> String {
+pub(crate) fn fold_vi_ascii(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars().flat_map(|c| c.to_lowercase()) {
         if is_combining_diacritical_mark(ch) {
@@ -783,6 +783,13 @@ impl ComposerView {
                     let (picker_open, pick_tab, emo_sugg, has_fmt) =
                         store_in.update(cx, |s, _cx| {
                             let prev = std::mem::replace(&mut s.draft, val.clone());
+                            if let Some(tid) = s.active.clone() {
+                                if s.draft.trim().is_empty() {
+                                    s.drafts.remove(&tid);
+                                } else {
+                                    s.drafts.insert(tid, s.draft.clone());
+                                }
+                            }
                             let has_fmt = s.composer_fmt_open || s.composer_fmt.has_any();
                             if has_fmt {
                                 s.composer_fmt.sync_text_edit(&prev, &s.draft);
@@ -2103,6 +2110,8 @@ impl ComposerView {
 
         let store_img = self.store.clone();
         let store_file = self.store.clone();
+        let store_snip = self.store.clone();
+        let store_snip_keep = self.store.clone();
 
         let kbd_hint = if send_on_enter {
             t(
@@ -2213,6 +2222,46 @@ impl ComposerView {
                     chat_actions::pick_file(store_file.clone(), cx);
                 }),
             ))
+            // 3b. Chụp màn hình gửi nhanh (trái: ẩn Cilo khi chụp · phải: giữ Cilo)
+            .child(
+                div()
+                    .id("tool-screenshot")
+                    .size(px(30.0))
+                    .rounded(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.hover_subtle))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(t(
+                            lang,
+                            "Chụp màn hình (Ctrl+Alt+S · chuột phải để giữ Cilo)",
+                            "Screenshot (Ctrl+Alt+S · right-click to keep Cilo)",
+                        ))
+                        .build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                        cx.stop_propagation();
+                        chat_actions::capture_screenshot_now(
+                            store_snip_keep.clone(),
+                            false,
+                            Some(window),
+                            cx,
+                        );
+                    })
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        chat_actions::capture_screenshot_now(
+                            store_snip.clone(),
+                            true,
+                            Some(window),
+                            cx,
+                        );
+                    })
+                    .child(icon(IconKind::Camera, 17.0, pal.muted)),
+            )
             // 4. Định dạng tin nhắn Aa
             .child(
                 div()

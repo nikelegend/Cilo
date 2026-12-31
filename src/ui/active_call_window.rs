@@ -2196,16 +2196,28 @@ impl ActiveCallWindowView {
                             .gap(px(6.0))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.devices.selected_video = dev_path.clone();
-                                api::set_video_device(&dev_path);
-                                this.store.update(cx, |s, cx| {
-                                    let l = s.lang();
-                                    s.show_toast(
-                                        t(l, "Đã đổi thiết bị camera", "Changed camera device"),
-                                        false,
-                                        cx,
-                                    );
-                                });
+                                let chosen = dev_path.clone();
+                                this.devices.selected_video = chosen.clone();
+                                let store_c = this.store.clone();
+                                cx.spawn(async move |_this, cx| {
+                                    let _ = spawn_bg(async move {
+                                        if is_group {
+                                            api::group_set_video_device(chosen).await
+                                        } else {
+                                            api::call_set_video_device(chosen).await
+                                        }
+                                    })
+                                    .await;
+                                    store_c.update(cx, |s, cx| {
+                                        let l = s.lang();
+                                        s.show_toast(
+                                            t(l, "Đã đổi thiết bị camera", "Changed camera device"),
+                                            false,
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .detach();
                                 cx.notify();
                             }))
                             .child(

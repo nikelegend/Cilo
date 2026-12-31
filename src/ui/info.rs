@@ -3140,6 +3140,82 @@ impl Render for InfoPanelView {
             body = body.child(sec_security);
         }
 
+        // 9b) Tin nhắn đã đánh dấu sao & Xuất lịch sử trò chuyện
+        {
+            let st_star = self.store.clone();
+            let tid_star = tid.clone();
+            let st_exp = self.store.clone();
+            let tid_exp = tid.clone();
+            let nm_exp = thread.name.clone();
+            let grp_exp = is_group;
+
+            let util_row = |id: &'static str,
+                            kind: IconKind,
+                            ico_color: gpui::Hsla,
+                            lbl: &'static str,
+                            on_click: Box<dyn Fn(&mut Window, &mut App) + 'static>|
+             -> AnyElement {
+                div()
+                    .id(id)
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(9.0))
+                    .bg(pal.surface2)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal.surface3))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_click(window, cx);
+                    })
+                    .child(icon(kind, 14.5, ico_color))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text)
+                            .child(lbl),
+                    )
+                    .into_any_element()
+            };
+
+            let sec_tools = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(util_row(
+                    "info-btn-starred",
+                    IconKind::Star,
+                    hex(0xf59e0b),
+                    t(lang, "Tin nhắn đã đánh dấu sao", "Starred messages"),
+                    Box::new(move |_, cx| {
+                        st_star.update(cx, |s, cx| {
+                            s.starred_filter_tid = Some(tid_star.clone());
+                            s.starred_open = true;
+                            cx.notify();
+                        });
+                    }),
+                ))
+                .child(util_row(
+                    "info-btn-export",
+                    IconKind::Download,
+                    pal.accent,
+                    t(lang, "Xuất lịch sử (.html / .txt)", "Export chat (.html / .txt)"),
+                    Box::new(move |_, cx| {
+                        st_exp.update(cx, |s, cx| {
+                            s.export_modal = Some((tid_exp.clone(), nm_exp.clone(), grp_exp));
+                            cx.notify();
+                        });
+                    }),
+                ));
+            body = body.child(sec_tools);
+        }
+
         // 10) DANGER ZONE (Xoá lịch sử, Rời nhóm / Giải tán / Huỷ kết bạn / Chặn)
         {
             let _ = &my_uid;
